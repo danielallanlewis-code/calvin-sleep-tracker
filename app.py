@@ -282,7 +282,6 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
                 solid_naps = 0
                 calm_holds = 0
                 for _, m_row in grp.iterrows():
-                    # Check if this action prevented a Cortisol Screech in the next 30m
                     had_followup_screech = any(
                         m_row["ts_dt"] < s_ts <= m_row["ts_dt"] + timedelta(minutes=30)
                         for s_ts in screech_times
@@ -319,9 +318,12 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
                 if not best_calm_row.empty:
                     best_calm_action = best_calm_row.iloc[0]["Action"]
 
-            # Rank boredom resets by how well they prevent a Cortisol Screech (Calm Hold)
+            # Strictly restrict boredom stimulation shifts to non-feed/non-diaper resets
             bored_df = pd.DataFrame(action_stats).sort_values(by=["_calm_score", "Uses"], ascending=False)
-            bored_candidates = valid_m[valid_m["mood_tag"] == "Fussy / Bored"]["norm_action"].tolist()
+            bored_candidates = [
+                a for a in valid_m[valid_m["mood_tag"] == "Fussy / Bored"]["norm_action"].tolist()
+                if a in BOREDOM_ACTIONS
+            ]
             if bored_candidates:
                 best_bored_row = bored_df[bored_df["Action"].isin(bored_candidates)]
                 if not best_bored_row.empty:
@@ -529,7 +531,12 @@ def get_recommendation(
             if is_hungry_due:
                 return f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Hunger is driving this fuss. Offer a full feed before continuing the wake window.{status_tail}"
             if mins_since_diaper and mins_since_diaper >= diaper_fuss_threshold:
-                return f"🧷 **CHANGE DIAPER & RESET ({mins_awake}m / {target_ww}m WW):** Change his diaper ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle), then continue **{m_act or best_bored}** until **{target_ww - 10}m** awake.{status_tail}"
+                return f"🧷 **CHANGE DIAPER & RESET ({mins_awake}m / {target_ww}m WW):** Change his diaper ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle), then continue **{best_bored}** until **{target_ww - 10}m** awake.{status_tail}"
+            if m_act in {"Feed / Top-Off", "Diaper Change"}:
+                return (
+                    f"🔄 **RESET COMPLETE ({m_act}) — HOLD UNTIL {target_ww - 10}M AWAKE ({mins_awake}m / {target_ww}m WW):** "
+                    f"Keep him calmly engaged with **{best_bored}** until wind-down.{status_tail}"
+                )
             if m_act in BOREDOM_ACTIONS:
                 backup_act = "Outside / Fresh Air Reset" if m_act != "Outside / Fresh Air Reset" else "New Room / Toy Switch"
                 return (
