@@ -25,13 +25,23 @@ MOOD_OPTIONS = [
     "Wired / Fighting Sleep"
 ]
 
-# Legacy tag mapping so older logs still calibrate properly
 WIRED_TAGS = {"Wired / Fighting Sleep", "Crib Dance / Wired", "Night Party (Awake)"}
+
+# --- SMART MOBILE TIME PARSER (HANDLES 24-HR VS 12-HR PM CONFUSION) ---
+def resolve_mobile_time(t_val, now_dt):
+    dt = TZ.localize(datetime.combine(now_dt.date(), t_val))
+    if 1 <= t_val.hour <= 5 and now_dt.hour >= 12:
+        pm_candidate = dt + timedelta(hours=12)
+        if pm_candidate <= now_dt + timedelta(minutes=2):
+            return pm_candidate
+    if dt > now_dt + timedelta(minutes=2):
+        dt -= timedelta(days=1)
+    return dt
 
 # --- AUTO-CLASSIFY FEED BY WINDOW DURATION & TIME OF DAY ---
 def classify_feed(start_dt, end_dt, learned_full_mins=10):
     dur_mins = max(1, int(round((end_dt - start_dt).total_seconds() / 60)))
-    if start_dt.hour >= 20 or start_dt.hour < 5 or (start_dt.hour == 5 and start_dt.minute < 30):
+    if start_dt.hour >= 20 or start_dt.hour < 6:
         return "Night Feed", dur_mins
     if dur_mins >= learned_full_mins:
         return "Full Feed", dur_mins
@@ -72,7 +82,7 @@ def get_mins_awake_at(target_dt, sleep_df):
     latest_wake = prior_wakes["end_dt"].max()
     return max(0, int((target_dt - latest_wake).total_seconds() / 60))
 
-# --- PROGRESSIVE 5-MONTH + OVERNIGHT CORRELATION ENGINE ---
+# --- PROGRESSIVE 5-MONTH + 24-HOUR OVERNIGHT CORRELATION ENGINE ---
 def analyze_intelligence(sleep_df, mood_df):
     slot_targets = {1: 110, 2: 125, 3: 135, "bed": 155}
     sample_count = 0
@@ -116,22 +126,23 @@ def analyze_intelligence(sleep_df, mood_df):
                 elif curr_row["sleep_type"] == "Night" and curr_row["start_dt"].hour >= 17:
                     slot_samples["bed"].append(ww)
 
-            # Overnight correlation: check if night sleep had false start (<=45m first stretch)
             day_naps = day_grp[day_grp["sleep_type"] == "Nap"]
-            day_nights = day_grp[(day_grp["sleep_type"] == "Night") & (day_grp["start_dt"].dt.hour >= 17)]
+            day_nights = day_grp[day_grp["sleep_type"] == "Night"]
             if not day_nights.empty:
                 first_night = day_nights.iloc[0]
                 day_total = int(day_naps["dur"].sum()) if not day_naps.empty else 0
                 last_ww = None
-                if not day_naps.empty:
+                if not day_naps.empty and first_night["start_dt"] > day_naps.iloc[-1]["end_dt"]:
                     last_ww = int((first_night["start_dt"] - day_naps.iloc[-1]["end_dt"]).total_seconds() / 60)
                 false_start = first_night["dur"] <= 45
                 longest_stretch = int(day_nights["dur"].max())
+                total_night = int(day_nights["dur"].sum())
                 overnight_insights.append({
                     "day_total": day_total,
                     "last_ww": last_ww,
                     "false_start": false_start,
-                    "longest_stretch": longest_stretch
+                    "longest_stretch": longest_stretch,
+                    "total_night": total_night
                 })
 
         total_learned = sum(len(v) for v in slot_samples.values())
@@ -195,8 +206,9 @@ def analyze_intelligence(sleep_df, mood_df):
 
     return slot_targets, calibration_note, best_calm_action, best_boredom_action, action_stats, overnight_insights
 
-# --- 3-VS-4 NAP DAY TRAJECTORY & TARGET PREDICTOR ---
-def evaluate_day_trajectory(active_sleep, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now):
+# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR ---
+def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now):
+    is_overnight_hours = (now.hour >= 19 or now.hour < 6)
     cutoff_dt = now.replace(hour=17, minute=35, second=0, microsecond=0)
     next_nap_num = naps_today_count + 1
     bucket = 1 if next_nap_num == 1 else (2 if next_nap_num == 2 else 3)
@@ -205,6 +217,7 @@ def evaluate_day_trajectory(active_sleep, last_end_dt, naps_today_count, last_na
     if 0 < last_nap_mins < 35 and naps_today_count > 0:
         base_ww = max(85, base_ww - 15)
 
+    # 1. Currently Asleep
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         if active_sleep["sleep_type"] == "Nap":
@@ -212,11 +225,26 @@ def evaluate_day_trajectory(active_sleep, last_end_dt, naps_today_count, last_na
             cap_time = start_dt + timedelta(minutes=max_cap)
             pace = "3-Nap Pace" if (naps_today_count <= 2 and total_day_mins >= 60) else "4-Nap Bridge"
             return base_ww, "Max Cap", cap_time.strftime("%I:%M %p").lstrip("0"), pace
-        return slot_targets["bed"], "Night Mode", "Target 6:30–7:30 AM", "Overnight"
+        return slot_targets["bed"], "Morning Anchor", "6:30–7:30 AM", "Overnight Sleep"
 
     if not last_end_dt:
         return base_ww, "Next Target", "Log wake time", "Awaiting Wake"
 
+    # 2. Awake during Overnight Hours (7:00 PM – 5:59 AM)
+    if is_overnight_hours:
+        last_sleep_dur = 0
+        if last_wake:
+            ls_s = datetime.fromisoformat(last_wake["start_time"]).astimezone(TZ)
+            ls_e = datetime.fromisoformat(last_wake["end_time"]).astimezone(TZ)
+            last_sleep_dur = int((ls_e - ls_s).total_seconds() / 60)
+
+        if last_wake and last_wake["sleep_type"] == "Night" and last_sleep_dur <= 45 and now.hour >= 19:
+            return 45, "Night Mode", "False Start Reset", "Overnight Wake"
+        if 4 <= now.hour < 6:
+            return 30, "Snooze Goal", "Hold till 6:15 AM", "Early Rising Zone"
+        return 60, "Night Mode", "Back to Night Sleep", "Overnight Wake"
+
+    # 3. Daytime Trajectory (6:00 AM – 6:59 PM)
     ideal_nap_dt = last_end_dt + timedelta(minutes=base_ww)
     rem_budget = max(0, 195 - total_day_mins)
 
@@ -240,13 +268,13 @@ def evaluate_day_trajectory(active_sleep, last_end_dt, naps_today_count, last_na
 
     return base_ww, f"Sweet Spot N{next_nap_num}", ideal_nap_dt.strftime("%I:%M %p").lstrip("0"), pace_label
 
-# --- HUNGER + MOOD-AWARE RECOMMENDATION ENGINE ---
-def get_recommendation(active_sleep, active_feed, mins_awake, target_ww, total_day_mins, now, recent_mood, best_calm, best_bored, pace_label, mins_since_feed, last_feed_type):
+# --- 24-HOUR HUNGER + MOOD-AWARE RECOMMENDATION ENGINE ---
+def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins, now, recent_mood, best_calm, best_bored, pace_label, mins_since_feed, last_feed_type):
     if active_feed:
         f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
         feeding_mins = max(0, int((now - f_start).total_seconds() / 60))
-        auto_label = "Full Feed" if feeding_mins >= 10 else "Top-Off / Snack"
-        return f"🍼 **Currently Feeding ({feeding_mins}m):** Auto-classifying as **{auto_label}** (switches to Full Feed at 10m)."
+        auto_label = "Night Feed" if (now.hour >= 20 or now.hour < 6) else ("Full Feed" if feeding_mins >= 10 else "Top-Off / Snack")
+        return f"🍼 **Currently Feeding ({feeding_mins}m):** Auto-classifying as **{auto_label}** (switches to Full Feed at 10m during day)."
 
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
@@ -258,31 +286,69 @@ def get_recommendation(active_sleep, active_feed, mins_awake, target_ww, total_d
                 return "🛑 **Cap Nap Soon:** Total day sleep is near ~3h 15m. Wake gently to prevent a split night."
             if 18 <= asleep_mins <= 32:
                 return "👀 **Cycle Transition Zone:** Pause 5 mins if he stirs. If rescuing, cap attempt at 10–15 mins."
+            return f"💤 **Currently Asleep ({asleep_mins}m):** Hold steady ({pace_label})."
         else:
+            hrs_asleep = round(asleep_mins / 60, 1)
             if asleep_mins <= 45:
                 return f"🌙 **Night Sleep Started ({asleep_mins}m):** Watch the 35–45m cycle mark for a false start."
-            return f"💤 **Night Sleep ({asleep_mins}m):** Hold steady. If he wakes to feed, log a Night Feed & keep room dark."
-        return f"💤 **Currently Asleep ({asleep_mins}m):** Hold steady ({pace_label})."
+            if 5 <= now.hour < 7:
+                return f"🌅 **Morning Stretch ({hrs_asleep}h asleep):** Any wake at or after 6:00 AM anchors Nap 1. Before 6:00 AM, treat as night."
+            return f"💤 **Night Sleep ({hrs_asleep}h / {asleep_mins}m):** Hold steady. If he wakes, tap **⏹️ Woke Up Now** to track night stretch & feed timing."
 
-    hunger_threshold = 105 if last_feed_type == "Top-Off / Snack" else 150
+    is_overnight_hours = (now.hour >= 19 or now.hour < 6)
+    hunger_threshold = 105 if last_feed_type == "Top-Off / Snack" else (180 if is_overnight_hours else 150)
     is_hungry_due = (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold)
     recently_fed = (mins_since_feed is not None) and (mins_since_feed <= 60)
 
+    # --- OVERNIGHT AWAKE GUIDANCE (7:00 PM – 5:59 AM) ---
+    if is_overnight_hours:
+        last_sleep_dur = 0
+        if last_wake:
+            ls_s = datetime.fromisoformat(last_wake["start_time"]).astimezone(TZ)
+            ls_e = datetime.fromisoformat(last_wake["end_time"]).astimezone(TZ)
+            last_sleep_dur = int((ls_e - ls_s).total_seconds() / 60)
+
+        if recent_mood is not None and recent_mood["mood_tag"] in WIRED_TAGS:
+            return (
+                f"🦉 **Split Night / Wired ({mins_awake}m awake):** Keep room pitch black, zero eye contact or play, "
+                f"and use boring motion/rocking. Log **▶️ Fell Asleep Now (Night)** as soon as he drifts off."
+            )
+        if last_wake and last_wake["sleep_type"] == "Night" and last_sleep_dur <= 45 and now.hour >= 19:
+            return (
+                f"⚡ **False Start ({last_sleep_dur}m first stretch):** Likely overtired or undertired at bedtime. "
+                f"Soothe in the dark without starting a full feed cycle unless genuinely hungry ({mins_since_feed or '?'}m since feed)."
+            )
+        if 4 <= now.hour < 6:
+            return (
+                f"🌄 **Early Rising Zone ({now.strftime('%I:%M %p').lstrip('0')}):** Sleep pressure is lowest now. "
+                f"Hold/rock/snooze-feed in total darkness until at least **6:15 AM** so his body clock doesn't lock in a 5 AM wake."
+            )
+        if is_hungry_due:
+            return (
+                f"🍼 **Overnight Hunger Window ({mins_since_feed}m since {last_feed_type}):** "
+                f"Tap **🍼 Start Feed Now**, keep lights off, skip diaper change unless needed, and put straight back down as **Night**."
+            )
+        return (
+            f"🌙 **Overnight Wake ({mins_awake}m awake):** Fed {mins_since_feed or '?'}m ago—try 5–10m of dark rocking/patting "
+            f"before offering a feed so he doesn't build a habit wake."
+        )
+
+    # --- DAYTIME AWAKE GUIDANCE (6:00 AM – 6:59 PM) ---
     if recent_mood is not None:
         m_tag = recent_mood["mood_tag"]
         m_act = recent_mood.get("action_taken", "")
         if m_tag == "Cortisol Screech":
             hunger_nudge = f" Also due to eat ({mins_since_feed}m since {last_feed_type})—offer milk once calm." if is_hungry_due else ""
+            if mins_awake >= 85:
+                return (
+                    f"🧯 **Early Wall / De-Escalation ({mins_awake}m awake):** Logged *{m_act}*. "
+                    f"Use **{best_calm}** and go straight into dark wind-down now instead of waiting.{hunger_nudge}"
+                )
             return (
                 f"🧯 **Active De-Escalation ({mins_awake}m awake):** Logged *{m_act}*. "
                 f"Top proven reset: **{best_calm}**.{hunger_nudge}"
             )
         if m_tag in WIRED_TAGS:
-            if now.hour >= 20 or now.hour < 6:
-                return (
-                    f"🌙 **Night Party / Wired ({mins_awake}m awake):** Keep lights off, zero play, boring soothing only. "
-                    f"Check if daytime sleep exceeded 3h 15m."
-                )
             return (
                 f"🤸 **Undertired Pivot (+15m WW → {target_ww}m):** Calvin wasn't ready yet. "
                 f"Keep lights low, do calm floor play for 15m, and retry wind-down at **{target_ww - 10}m**."
@@ -343,6 +409,8 @@ def render_live_war_room():
     if now.hour < 6:
         today_start -= timedelta(days=1)
 
+    # 24-hour cycle anchor (starts at 7:00 PM last night so overnight + today stay visible together)
+    cycle_start = today_start - timedelta(hours=11)
     seven_days_ago_iso = (now - timedelta(days=7)).isoformat()
 
     hist_sleep_res = db.table("sleep_logs").select("*").gte("start_time", seven_days_ago_iso).not_.is_("end_time", "null").order("start_time", desc=False).execute()
@@ -355,6 +423,8 @@ def render_live_war_room():
     hist_feed_df = pd.DataFrame(hist_feed_res.data)
 
     total_day_mins = 0
+    total_night_mins = 0
+    night_wakes_count = 0
     last_nap_mins = 0
     naps_today_count = 0
     morning_wake_str = "Not logged"
@@ -373,6 +443,11 @@ def render_live_war_room():
             total_day_mins = int(today_naps["dur"].sum())
             last_nap_mins = int(today_naps.iloc[-1]["dur"])
             naps_today_count = len(today_naps)
+
+        cycle_nights = hist_sleep_df[(hist_sleep_df["sleep_type"] == "Night") & (hist_sleep_df["end_dt"] >= cycle_start)]
+        if not cycle_nights.empty:
+            total_night_mins = int(cycle_nights["dur"].sum())
+            night_wakes_count = max(0, len(cycle_nights) - 1)
 
     mins_awake = 0
     last_end_dt = None
@@ -396,8 +471,9 @@ def render_live_war_room():
         hist_feed_df["end_dt"] = pd.to_datetime(hist_feed_df["end_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
         hist_feed_df["dur"] = (hist_feed_df["end_dt"] - hist_feed_df["start_dt"]).dt.total_seconds() / 60
 
-        if len(hist_feed_df) >= 4:
-            med_feed = int(hist_feed_df["dur"].median())
+        day_feeds_only = hist_feed_df[hist_feed_df["feed_type"] != "Night Feed"]
+        if len(day_feeds_only) >= 4:
+            med_feed = int(day_feeds_only["dur"].median())
             learned_full_mins = max(8, min(18, med_feed))
 
         latest_feed = hist_feed_df.iloc[0]
@@ -418,13 +494,18 @@ def render_live_war_room():
         hist_sleep_df, hist_mood_df
     )
     target_ww, target_label, target_val, pace_label = evaluate_day_trajectory(
-        active_sleep, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now
+        active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now
     )
 
-    if recent_mood_event is not None and recent_mood_event["mood_tag"] in WIRED_TAGS:
-        target_ww += 15
-        if not active_sleep and last_end_dt and "Sweet Spot" in target_label:
-            target_val = (last_end_dt + timedelta(minutes=target_ww)).strftime("%I:%M %p").lstrip("0")
+    # Adjust target card immediately if mood event shifted window
+    if recent_mood_event is not None:
+        if recent_mood_event["mood_tag"] in WIRED_TAGS and not (now.hour >= 19 or now.hour < 6):
+            target_ww += 15
+            if not active_sleep and last_end_dt and "Sweet Spot" in target_label:
+                target_val = (last_end_dt + timedelta(minutes=target_ww)).strftime("%I:%M %p").lstrip("0")
+        elif recent_mood_event["mood_tag"] == "Cortisol Screech" and mins_awake >= 85 and not active_sleep:
+            if "Sweet Spot" in target_label or "Bedtime" in target_label:
+                target_val = "Now (Wind Down)"
 
     st.title("🍼 Calvin Sleep & Mood War Room")
     st.caption(
@@ -434,13 +515,19 @@ def render_live_war_room():
     parent = st.radio("Logging as:", ["Daniel", "Ashley"], horizontal=True)
 
     state_str = "Asleep" if active_sleep else ("Feeding" if active_feed else f"Awake ({mins_awake}m)")
+    is_night_display = (now.hour >= 19 or now.hour < 6) or (active_sleep and active_sleep["sleep_type"] == "Night")
+
     c1, c2, c3 = st.columns(3)
     c1.metric("State", state_str)
-    c2.metric("Day Sleep", f"{total_day_mins}m / 195m", delta=f"{naps_today_count} naps")
+    if is_night_display:
+        night_hrs = round(total_night_mins / 60, 1)
+        c2.metric("Night Sleep", f"{night_hrs}h", delta=f"{night_wakes_count} wakes")
+    else:
+        c2.metric("Day Sleep", f"{total_day_mins}m / 195m", delta=f"{naps_today_count} naps")
     c3.metric(target_label, target_val)
 
     st.info(get_recommendation(
-        active_sleep, active_feed, mins_awake, target_ww, total_day_mins,
+        active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins,
         now, recent_mood_event, best_calm_act, best_bored_act, pace_label,
         mins_since_feed, last_feed_type
     ))
@@ -450,7 +537,8 @@ def render_live_war_room():
     col_a, col_b = st.columns(2)
     with col_a:
         if not active_sleep:
-            sleep_kind = st.radio("Sleep Type", ["Nap", "Night"], horizontal=True)
+            default_sleep_idx = 1 if (now.hour >= 18 or now.hour < 6) else 0
+            sleep_kind = st.radio("Sleep Type", ["Nap", "Night"], index=default_sleep_idx, horizontal=True)
             if st.button("▶️ Fell Asleep Now", use_container_width=True, type="primary"):
                 db.table("sleep_logs").insert({
                     "sleep_type": sleep_kind,
@@ -466,7 +554,7 @@ def render_live_war_room():
                         "rescued": True
                     }).eq("id", last_wake["id"]).execute()
                     st.rerun()
-            if morning_wake_str == "Not logged":
+            if morning_wake_str == "Not logged" and 6 <= now.hour < 12:
                 if st.button("☀️ Morning Wake-Up Now", use_container_width=True):
                     db.table("sleep_logs").insert({
                         "sleep_type": "Night",
@@ -542,11 +630,11 @@ def render_live_war_room():
 
             if edit_target == "Mood / Event Log":
                 if not hist_mood_df.empty:
-                    today_m = hist_mood_df[hist_mood_df["ts_dt"] >= today_start].copy()
-                    if not today_m.empty:
+                    recent_m = hist_mood_df[hist_mood_df["ts_dt"] >= cycle_start].copy()
+                    if not recent_m.empty:
                         m_options = {
                             f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — {row['mood_tag']} ({row['action_taken']})": row
-                            for _, row in today_m.iterrows()
+                            for _, row in recent_m.iterrows()
                         }
                         selected_m_label = st.selectbox("Select mood entry", list(m_options.keys()))
                         sel_m = m_options[selected_m_label]
@@ -562,9 +650,7 @@ def render_live_war_room():
 
                         eb1, eb2 = st.columns(2)
                         if eb1.button("💾 Update Mood Entry", use_container_width=True, type="primary"):
-                            upd_dt = TZ.localize(datetime.combine(now.date(), new_m_time))
-                            if upd_dt > now:
-                                upd_dt -= timedelta(days=1)
+                            upd_dt = resolve_mobile_time(new_m_time, now)
                             upd_awake = get_mins_awake_at(upd_dt, hist_sleep_df)
                             db.table("mood_logs").update({
                                 "timestamp": upd_dt.isoformat(),
@@ -577,17 +663,17 @@ def render_live_war_room():
                             db.table("mood_logs").delete().eq("id", int(sel_m["id"])).execute()
                             st.rerun()
                     else:
-                        st.caption("No mood entries logged today to edit.")
+                        st.caption("No mood entries logged in the last 24h to edit.")
                 else:
                     st.caption("No mood entries available.")
 
             elif edit_target == "Feed Log":
                 if not hist_feed_df.empty:
-                    today_f = hist_feed_df[hist_feed_df["start_dt"] >= today_start].copy()
-                    if not today_f.empty:
+                    recent_f = hist_feed_df[hist_feed_df["start_dt"] >= cycle_start].copy()
+                    if not recent_f.empty:
                         f_options = {
                             f"{row['start_dt'].strftime('%I:%M %p').lstrip('0')} – {row['end_dt'].strftime('%I:%M %p').lstrip('0')} ({row['feed_type']}, {int(round(row['dur']))}m)": row
-                            for _, row in today_f.iterrows()
+                            for _, row in recent_f.iterrows()
                         }
                         selected_f_label = st.selectbox("Select feed entry", list(f_options.keys()))
                         sel_f = f_options[selected_f_label]
@@ -598,10 +684,8 @@ def render_live_war_room():
 
                         fb1, fb2 = st.columns(2)
                         if fb1.button("💾 Update Feed Window", use_container_width=True, type="primary"):
-                            upd_fs = TZ.localize(datetime.combine(now.date(), new_f_start))
-                            upd_fe = TZ.localize(datetime.combine(now.date(), new_f_end))
-                            if upd_fe > now:
-                                upd_fe -= timedelta(days=1)
+                            upd_fs = resolve_mobile_time(new_f_start, now)
+                            upd_fe = resolve_mobile_time(new_f_end, now)
                             if upd_fs > upd_fe:
                                 upd_fs -= timedelta(days=1)
                             upd_ftype, _ = classify_feed(upd_fs, upd_fe, learned_full_mins)
@@ -615,17 +699,17 @@ def render_live_war_room():
                             db.table("feed_logs").delete().eq("id", int(sel_f["id"])).execute()
                             st.rerun()
                     else:
-                        st.caption("No completed feed windows logged today to edit.")
+                        st.caption("No completed feed windows logged in the last 24h to edit.")
                 else:
                     st.caption("No feed entries available.")
 
             else:
                 if not hist_sleep_df.empty:
-                    today_s = hist_sleep_df[hist_sleep_df["start_dt"] >= today_start].copy()
-                    if not today_s.empty:
+                    recent_s = hist_sleep_df[hist_sleep_df["end_dt"] >= cycle_start].copy()
+                    if not recent_s.empty:
                         s_options = {
                             f"{row['start_dt'].strftime('%I:%M %p').lstrip('0')} – {row['end_dt'].strftime('%I:%M %p').lstrip('0')} ({row['sleep_type']}, {int(row['dur'])}m)": row
-                            for _, row in today_s.iterrows()
+                            for _, row in recent_s.iterrows()
                         }
                         selected_s_label = st.selectbox("Select sleep entry", list(s_options.keys()))
                         sel_s = s_options[selected_s_label]
@@ -637,10 +721,8 @@ def render_live_war_room():
 
                         sb1, sb2 = st.columns(2)
                         if sb1.button("💾 Update Sleep Entry", use_container_width=True, type="primary"):
-                            upd_s_dt = TZ.localize(datetime.combine(now.date(), new_s_start))
-                            upd_e_dt = TZ.localize(datetime.combine(now.date(), new_s_end))
-                            if upd_e_dt > now:
-                                upd_e_dt -= timedelta(days=1)
+                            upd_s_dt = resolve_mobile_time(new_s_start, now)
+                            upd_e_dt = resolve_mobile_time(new_s_end, now)
                             if upd_s_dt > upd_e_dt:
                                 upd_s_dt -= timedelta(days=1)
                             db.table("sleep_logs").update({
@@ -653,7 +735,7 @@ def render_live_war_room():
                             db.table("sleep_logs").delete().eq("id", int(sel_s["id"])).execute()
                             st.rerun()
                     else:
-                        st.caption("No completed sleep entries logged today to edit.")
+                        st.caption("No completed sleep entries logged in the last 24h to edit.")
                 else:
                     st.caption("No sleep entries available.")
 
@@ -662,10 +744,8 @@ def render_live_war_room():
             past_feed_s = fc_start.time_input("Feed started", value=(now - timedelta(minutes=20)).time(), step=60)
             past_feed_e = fc_end.time_input("Feed ended", value=(now - timedelta(minutes=10)).time(), step=60)
             if st.button("Save Past Feed Window", use_container_width=True):
-                fs_dt = TZ.localize(datetime.combine(now.date(), past_feed_s))
-                fe_dt = TZ.localize(datetime.combine(now.date(), past_feed_e))
-                if fe_dt > now:
-                    fe_dt -= timedelta(days=1)
+                fs_dt = resolve_mobile_time(past_feed_s, now)
+                fe_dt = resolve_mobile_time(past_feed_e, now)
                 if fs_dt > fe_dt:
                     fs_dt -= timedelta(days=1)
                 auto_ftype, _ = classify_feed(fs_dt, fe_dt, learned_full_mins)
@@ -688,9 +768,7 @@ def render_live_war_room():
                 key="past_action"
             )
             if st.button("Save Past Mood Event", use_container_width=True):
-                mood_dt = TZ.localize(datetime.combine(now.date(), past_mood_t))
-                if mood_dt > now:
-                    mood_dt -= timedelta(days=1)
+                mood_dt = resolve_mobile_time(past_mood_t, now)
                 calc_mins_awake = get_mins_awake_at(mood_dt, hist_sleep_df)
                 db.table("mood_logs").insert({
                     "timestamp": mood_dt.isoformat(),
@@ -708,9 +786,7 @@ def render_live_war_room():
                 wake_t = st.time_input("Wake-up time", value=(now - timedelta(minutes=15)).time(), step=60)
                 rescued_custom = st.checkbox("Nap was rescued / extended", key="rescued_wake")
                 if st.button("Save Wake-Up Time", use_container_width=True):
-                    wake_dt = TZ.localize(datetime.combine(now.date(), wake_t))
-                    if wake_dt > now:
-                        wake_dt -= timedelta(days=1)
+                    wake_dt = resolve_mobile_time(wake_t, now)
                     if active_sleep:
                         db.table("sleep_logs").update({
                             "end_time": wake_dt.isoformat(),
@@ -730,9 +806,7 @@ def render_live_war_room():
             elif mode == "Fell Asleep Earlier (Start Active Timer)":
                 start_t = st.time_input("Fell asleep at", value=(now - timedelta(minutes=10)).time(), step=60)
                 if st.button("Start Active Sleep from Time", use_container_width=True):
-                    start_dt = TZ.localize(datetime.combine(now.date(), start_t))
-                    if start_dt > now:
-                        start_dt -= timedelta(days=1)
+                    start_dt = resolve_mobile_time(start_t, now)
                     if active_sleep:
                         db.table("sleep_logs").update({
                             "start_time": start_dt.isoformat(),
@@ -752,10 +826,8 @@ def render_live_war_room():
                 past_end_t = c_end.time_input("Woke up", value=(now - timedelta(minutes=10)).time(), step=60)
                 rescued_past = st.checkbox("Nap was rescued / extended", key="rescued_past")
                 if st.button("Save Completed Sleep", use_container_width=True):
-                    s_dt = TZ.localize(datetime.combine(now.date(), past_start_t))
-                    e_dt = TZ.localize(datetime.combine(now.date(), past_end_t))
-                    if e_dt > now:
-                        e_dt -= timedelta(days=1)
+                    s_dt = resolve_mobile_time(past_start_t, now)
+                    e_dt = resolve_mobile_time(past_end_t, now)
                     if s_dt > e_dt:
                         s_dt -= timedelta(days=1)
                     db.table("sleep_logs").insert({
@@ -767,52 +839,52 @@ def render_live_war_room():
                     }).execute()
                     st.rerun()
 
-    # --- TODAY'S TIMELINE ---
-    st.subheader("Today's Sleep, Feed & Mood Log")
+    # --- 24-HOUR TIMELINE (LAST NIGHT + TODAY) ---
+    st.subheader("Last 24h Sleep, Feed & Mood Log")
 
     if not hist_sleep_df.empty:
-        today_sleep_view = hist_sleep_df[hist_sleep_df["start_dt"] >= today_start].copy()
-        if not today_sleep_view.empty:
-            today_sleep_view["Window"] = (
-                today_sleep_view["start_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+        cycle_sleep_view = hist_sleep_df[hist_sleep_df["end_dt"] >= cycle_start].sort_values("start_dt", ascending=False).copy()
+        if not cycle_sleep_view.empty:
+            cycle_sleep_view["Window"] = (
+                cycle_sleep_view["start_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
                 + " – "
-                + today_sleep_view["end_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+                + cycle_sleep_view["end_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
             )
-            today_sleep_view["Mins"] = today_sleep_view["dur"].astype(int)
+            cycle_sleep_view["Mins"] = cycle_sleep_view["dur"].astype(int)
             st.dataframe(
-                today_sleep_view[["Window", "sleep_type", "Mins", "rescued", "logged_by"]],
+                cycle_sleep_view[["Window", "sleep_type", "Mins", "rescued", "logged_by"]],
                 use_container_width=True,
                 hide_index=True
             )
 
     if not hist_feed_df.empty:
-        today_feed_view = hist_feed_df[hist_feed_df["start_dt"] >= today_start].copy()
-        if not today_feed_view.empty:
-            today_feed_view["Window"] = (
-                today_feed_view["start_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+        cycle_feed_view = hist_feed_df[hist_feed_df["end_dt"] >= cycle_start].copy()
+        if not cycle_feed_view.empty:
+            cycle_feed_view["Window"] = (
+                cycle_feed_view["start_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
                 + " – "
-                + today_feed_view["end_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+                + cycle_feed_view["end_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
             )
-            today_feed_view["Mins"] = today_feed_view["dur"].round().astype(int)
+            cycle_feed_view["Mins"] = cycle_feed_view["dur"].round().astype(int)
             st.dataframe(
-                today_feed_view[["Window", "Mins", "feed_type", "logged_by"]],
+                cycle_feed_view[["Window", "Mins", "feed_type", "logged_by"]],
                 use_container_width=True,
                 hide_index=True
             )
 
     if not hist_mood_df.empty:
-        today_mood_view = hist_mood_df[hist_mood_df["ts_dt"] >= today_start].copy()
-        if not today_mood_view.empty:
-            today_mood_view["Time"] = today_mood_view["ts_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+        cycle_mood_view = hist_mood_df[hist_mood_df["ts_dt"] >= cycle_start].copy()
+        if not cycle_mood_view.empty:
+            cycle_mood_view["Time"] = cycle_mood_view["ts_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
             st.dataframe(
-                today_mood_view[["Time", "mood_tag", "mins_awake", "logged_by", "action_taken"]],
+                cycle_mood_view[["Time", "mood_tag", "mins_awake", "logged_by", "action_taken"]],
                 use_container_width=True,
                 hide_index=True
             )
         else:
-            st.caption("No mood events logged yet today.")
+            st.caption("No mood events logged in the last 24h.")
     else:
-        st.caption("No mood events logged yet today.")
+        st.caption("No mood events logged in the last 24h.")
 
     # --- 7-DAY PATTERN, RESCUE & OVERNIGHT INTELLIGENCE ---
     with st.expander("🧠 7-Day Pattern, Rescue & Overnight Insights"):
