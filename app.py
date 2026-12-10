@@ -67,7 +67,7 @@ if not hist_sleep_df.empty:
 
 mins_awake = 0
 last_end_dt = None
-if active_sleep and last_wake:
+if not active_sleep and last_wake:
     last_end_dt = datetime.fromisoformat(last_wake["end_time"]).astimezone(TZ)
     mins_awake = max(0, int((now - last_end_dt).total_seconds() / 60))
 
