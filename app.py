@@ -103,16 +103,56 @@ def get_mins_awake_at(target_dt, sleep_df):
     latest_wake = prior_wakes["end_dt"].max()
     return max(0, int((target_dt - latest_wake).total_seconds() / 60))
 
-# --- PROGRESSIVE 5-MONTH + MELTDOWN-CEILING + CROSS-STREAM ENGINE ---
+# --- DYNAMIC 7-DAY LEARNING ENGINE (SLEEP, FEEDS, DIAPERS & MOODS) ---
 def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
     slot_targets = {1: 115, 2: 130, 3: 140, "bed": 155}
     sample_count = 0
-    calibration_note = "5-mo tuned baseline (115m → 130m → 140m → 155m bed)"
     best_calm_action = "Dark Room / Fan Wind-Down"
     best_boredom_action = "Outside / Fresh Air Reset"
     action_stats = []
     overnight_insights = []
     cross_correlations = {}
+
+    # Dynamic Feed & Diaper Baselines (updated from Calvin's 7-day logs)
+    learned_day_feed_gap = 145
+    learned_night_feed_gap = 180
+    learned_diaper_gap = 120
+    feed_gap_learned = False
+    diaper_gap_learned = False
+
+    if not feed_df.empty and len(feed_df) >= 2:
+        f_sorted = feed_df.sort_values("start_dt").reset_index(drop=True)
+        day_gaps = []
+        night_gaps = []
+        for i in range(1, len(f_sorted)):
+            prev_f = f_sorted.iloc[i - 1]
+            curr_f = f_sorted.iloc[i]
+            gap = (curr_f["start_dt"] - prev_f["end_dt"]).total_seconds() / 60
+            if 60 <= gap <= 360:
+                if 6 <= prev_f["end_dt"].hour < 20:
+                    if prev_f["feed_type"] == "Full Feed":
+                        day_gaps.append(gap)
+                else:
+                    night_gaps.append(gap)
+
+        if len(day_gaps) >= 3:
+            learned_day_feed_gap = max(110, min(195, int(pd.Series(day_gaps).median())))
+            feed_gap_learned = True
+        if len(night_gaps) >= 2:
+            learned_night_feed_gap = max(150, min(270, int(pd.Series(night_gaps).median())))
+
+    if not diaper_df.empty and len(diaper_df) >= 3:
+        d_sorted = diaper_df.sort_values("ts_dt").reset_index(drop=True)
+        d_gaps = []
+        for i in range(1, len(d_sorted)):
+            prev_d = d_sorted.iloc[i - 1]
+            curr_d = d_sorted.iloc[i]
+            gap = (curr_d["ts_dt"] - prev_d["ts_dt"]).total_seconds() / 60
+            if 45 <= gap <= 240 and (6 <= prev_d["ts_dt"].hour < 21):
+                d_gaps.append(gap)
+        if len(d_gaps) >= 3:
+            learned_diaper_gap = max(85, min(165, int(pd.Series(d_gaps).median())))
+            diaper_gap_learned = True
 
     overtired_times = []
     meltdown_awakes = []
@@ -123,6 +163,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
         if not screech_df.empty:
             meltdown_awakes = screech_df["mins_awake"].tolist()
 
+    updated_sleep = False
     if not sleep_df.empty and len(sleep_df) >= 2:
         df = sleep_df.sort_values("start_dt").reset_index(drop=True)
         df["sleep_day"] = (df["start_dt"] - timedelta(hours=6)).dt.date
@@ -171,31 +212,23 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
                     "total_night": total_night
                 })
 
-        total_learned = sum(len(v) for v in slot_samples.values())
-        sample_count = total_learned
-        updated_any = False
+        sample_count = sum(len(v) for v in slot_samples.values())
         bounds = {1: (95, 135), 2: (110, 145), 3: (115, 155), "bed": (130, 170)}
         for k, vals in slot_samples.items():
             if len(vals) >= 2:
                 lo, hi = bounds[k]
                 slot_targets[k] = max(lo, min(hi, int(pd.Series(vals).median())))
-                updated_any = True
+                updated_sleep = True
 
         if meltdown_awakes:
             med_meltdown = int(pd.Series(meltdown_awakes).median())
             safe_ceiling = max(105, med_meltdown - 5)
             if slot_targets[3] > safe_ceiling + 15:
                 slot_targets[3] = safe_ceiling + 10
-                updated_any = True
+                updated_sleep = True
             if slot_targets["bed"] > safe_ceiling + 25:
                 slot_targets["bed"] = safe_ceiling + 20
-                updated_any = True
-
-        if updated_any:
-            calibration_note = (
-                f"Calibrated ({sample_count} clean windows): "
-                f"N1 {slot_targets[1]}m → N2 {slot_targets[2]}m → N3+ {slot_targets[3]}m → Bed {slot_targets['bed']}m"
-            )
+                updated_sleep = True
 
         unrescued_naps = df[(df["sleep_type"] == "Nap") & (df["rescued"] == False)].copy()
         if not unrescued_naps.empty:
@@ -281,7 +314,19 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
 
             action_stats = stats_df.drop(columns=["_score"]).to_dict("records")
 
-    return slot_targets, calibration_note, best_calm_action, best_boredom_action, action_stats, overnight_insights, cross_correlations
+    prefix = f"Calibrated ({sample_count} clean WWs)" if updated_sleep else "5-mo baseline"
+    feed_tag = f"Feed ~{learned_day_feed_gap}m" if feed_gap_learned else f"Feed {learned_day_feed_gap}m"
+    diaper_tag = f"Diaper ~{learned_diaper_gap}m" if diaper_gap_learned else f"Diaper {learned_diaper_gap}m"
+    calibration_note = (
+        f"{prefix}: N1 {slot_targets[1]}m → N2 {slot_targets[2]}m → N3+ {slot_targets[3]}m → Bed {slot_targets['bed']}m • "
+        f"{feed_tag} • {diaper_tag}"
+    )
+
+    return (
+        slot_targets, calibration_note, best_calm_action, best_boredom_action,
+        action_stats, overnight_insights, cross_correlations,
+        learned_day_feed_gap, learned_night_feed_gap, learned_diaper_gap
+    )
 
 # --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR ---
 def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now):
@@ -324,7 +369,6 @@ def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_cou
     ideal_nap_dt = last_end_dt + timedelta(minutes=base_ww)
     rem_budget = max(0, 195 - total_day_mins)
 
-    # Allow a 4th catnap bridge up to 6:00 PM ONLY if true daily awake time is low (<6h) and sleep budget remains
     allow_late_bridge = (naps_today_count == 3 and day_awake_mins < 360 and rem_budget >= 20)
     cutoff_dt = now.replace(hour=18, minute=0, second=0, microsecond=0) if allow_late_bridge else now.replace(hour=17, minute=30, second=0, microsecond=0)
 
@@ -347,8 +391,13 @@ def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_cou
 
     return base_ww, f"Sweet Spot N{next_nap_num}", ideal_nap_dt.strftime("%I:%M %p").lstrip("0"), pace_label
 
-# --- DECISIVE AUTOPILOT COMMAND ENGINE ---
-def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins, naps_today_count, last_nap_mins, day_awake_mins, now, recent_mood, best_calm, best_bored, pace_label, mins_since_feed, last_feed_type, mins_since_diaper, last_nap_rescued):
+# --- DECISIVE DATA-DRIVEN AUTOPILOT COMMAND ENGINE ---
+def get_recommendation(
+    active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins,
+    naps_today_count, last_nap_mins, day_awake_mins, now, recent_mood, best_calm,
+    best_bored, pace_label, mins_since_feed, last_feed_type, mins_since_diaper,
+    last_nap_rescued, hunger_threshold, learned_diaper_gap
+):
     if active_feed:
         f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
         feeding_mins = max(0, int((now - f_start).total_seconds() / 60))
@@ -387,9 +436,10 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
             return f"💤 **Night Sleep Active ({hrs_asleep}h / {asleep_mins}m):** Hold steady. Tap **Woke Up Now** immediately if he wakes."
 
     is_overnight_hours = (now.hour >= 19 or now.hour < 6)
-    hunger_threshold = 105 if last_feed_type == "Top-Off / Snack" else (180 if is_overnight_hours else 145)
     is_hungry_due = (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold)
-    diaper_due = (mins_since_diaper is not None) and (mins_since_diaper >= 115)
+    diaper_due_threshold = int(learned_diaper_gap * 0.85)
+    diaper_fuss_threshold = int(learned_diaper_gap * 0.70)
+    diaper_due = (mins_since_diaper is not None) and (mins_since_diaper >= diaper_due_threshold)
 
     # --- OVERNIGHT AWAKE COMMANDS (7:00 PM – 5:59 AM) ---
     if is_overnight_hours:
@@ -416,12 +466,12 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
             )
         if is_hungry_due:
             return (
-                f"🍼 **FEED IMMEDIATELY ({mins_since_feed}m since {last_feed_type}):** "
+                f"🍼 **FEED IMMEDIATELY ({mins_since_feed}m / {hunger_threshold}m cycle):** "
                 f"Tap **Start Feed Now**, keep lights off, skip diaper change unless dirty, and put straight back down."
             )
         return (
             f"🌙 **SOOTHE ONLY — DO NOT FEED ({mins_awake}m awake):** "
-            f"Only {mins_since_feed or '?'}m since last feed. Rock/pat in pitch darkness back to sleep."
+            f"Only {mins_since_feed or '?'}m into his {hunger_threshold}m night feed cycle. Rock/pat in pitch darkness back to sleep."
         )
 
     # --- DAYTIME AWAKE COMMANDS (6:00 AM – 6:59 PM) ---
@@ -446,16 +496,16 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
 
         if m_tag == "Fussy / Bored" and mins_awake < target_ww - 15:
             if is_hungry_due:
-                return f"🍼 **FEED HIM NOW ({mins_since_feed}m since {last_feed_type}):** Hunger is driving this fuss. Offer a full feed before continuing the wake window."
-            if mins_since_diaper and mins_since_diaper >= 90:
-                return f"🧷 **CHANGE DIAPER & RESET ({mins_awake}m / {target_ww}m WW):** Change his diaper ({mins_since_diaper}m ago), then move to **{best_bored}** until **{target_ww - 10}m** awake."
+                return f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Hunger is driving this fuss. Offer a full feed before continuing the wake window."
+            if mins_since_diaper and mins_since_diaper >= diaper_fuss_threshold:
+                return f"🧷 **CHANGE DIAPER & RESET ({mins_awake}m / {target_ww}m WW):** Change his diaper ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle), then move to **{best_bored}** until **{target_ww - 10}m** awake."
             next_move = best_bored if m_act != best_bored else "Outside / Fresh Air Reset"
             return f"🔄 **STIMULATION SHIFT ({mins_awake}m / {target_ww}m WW):** Move immediately to **{next_move}**. Do not start nap wind-down until **{target_ww - 10}m** awake."
 
     if "Final Stretch" in pace_label:
         if mins_awake < target_ww - 15:
-            feed_cmd = f" Offer a full feed now ({mins_since_feed}m since last feed)." if is_hungry_due else ""
-            return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW):** Start bath/feed/wind-down in **{target_ww - 15 - mins_awake}m** (early bedtime tonight to protect against overtiredness).{feed_cmd}"
+            feed_cmd = f" Offer a full feed now ({mins_since_feed}m / {hunger_threshold}m cycle)." if is_hungry_due else ""
+            return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW):** Start bath/feed/wind-down in **{target_ww - 15 - mins_awake}m**.{feed_cmd}"
         diaper_cmd = " Change diaper first, then start" if diaper_due else " Start"
         return f"🛏️ **START BEDTIME ROUTINE NOW ({mins_awake}m awake):**{diaper_cmd} bath, final feed, and dark wind-down immediately."
 
@@ -466,7 +516,7 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
 
     if is_hungry_due and mins_awake >= target_ww - 30:
         return (
-            f"🍼 **FEED HIM NOW ({mins_since_feed}m since {last_feed_type}):** "
+            f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** "
             f"Give a full feed immediately before wind-down ({target_ww - 10 - max(0, mins_awake)}m until wind-down) so hunger does not cut this nap short."
         )
 
@@ -474,14 +524,14 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
 
     if mins_awake < 80:
         if is_hungry_due:
-            return f"🍼 **FEED HIM NOW ({mins_since_feed}m since {last_feed_type}):** Too early for a nap ({mins_awake}m awake)—offer a full feed now."
+            return f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Too early for a nap ({mins_awake}m awake)—offer a full feed now."
         if diaper_due:
-            return f"🧷 **CHANGE DIAPER NOW ({mins_since_diaper}m ago):** Change him, then engage with **{best_bored}** ({mins_awake}m / {target_ww}m WW)."
+            return f"🧷 **CHANGE DIAPER NOW ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle):** Change him, then engage with **{best_bored}** ({mins_awake}m / {target_ww}m WW)."
         return f"🔄 **KEEP AWAKE & ENGAGED ({mins_awake}m / {target_ww}m WW • {pace_label}):** Use **{best_bored}**; wind-down starts in **{target_ww - 10 - mins_awake}m**."
 
     if 80 <= mins_awake < target_ww - 10:
         if is_hungry_due:
-            return f"🍼 **TOP OFF FEED NOW ({mins_since_feed}m ago):** Feed him now so he enters wind-down in **{target_ww - 10 - mins_awake}m** on a full stomach."
+            return f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Feed him now so he enters wind-down in **{target_ww - 10 - mins_awake}m** on a full stomach."
         return f"⚡ **LOWER STIMULATION ({mins_awake}m / {target_ww}m WW{rescue_note}):** Transition to quiet play now. Start dark wind-down in exactly **{target_ww - 10 - mins_awake}m**."
 
     if target_ww - 10 <= mins_awake <= target_ww + 5:
@@ -537,7 +587,6 @@ def render_live_war_room():
         hist_sleep_df["end_dt"] = pd.to_datetime(hist_sleep_df["end_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
         hist_sleep_df["dur"] = (hist_sleep_df["end_dt"] - hist_sleep_df["start_dt"]).dt.total_seconds() / 60
 
-        # Strictly look for a Night sleep ending at or after 5:30 AM for the true morning wake anchor
         morning_anchor_cutoff = today_start - timedelta(minutes=30)
         night_wakes = hist_sleep_df[
             (hist_sleep_df["sleep_type"] == "Night") & (hist_sleep_df["end_dt"] >= morning_anchor_cutoff)
@@ -572,6 +621,7 @@ def render_live_war_room():
 
     mins_since_feed = None
     last_feed_type = None
+    last_feed_end_dt = None
     last_feed_str = "Not logged"
     learned_full_mins = 10
     cycle_feed_count = 0
@@ -588,7 +638,8 @@ def render_live_war_room():
             learned_full_mins = max(8, min(18, med_feed))
 
         latest_feed = hist_feed_df.iloc[0]
-        mins_since_feed = max(0, int((now - latest_feed["end_dt"]).total_seconds() / 60))
+        last_feed_end_dt = latest_feed["end_dt"]
+        mins_since_feed = max(0, int((now - last_feed_end_dt).total_seconds() / 60))
         last_feed_type = latest_feed["feed_type"]
         last_feed_str = f"{mins_since_feed}m ago ({last_feed_type}, {int(round(latest_feed['dur']))}m)"
 
@@ -613,7 +664,6 @@ def render_live_war_room():
         cycle_wet_cnt = sum("Wet" in str(t) for t in cycle_diapers["diaper_type"])
         cycle_dirty_cnt = sum("Dirty" in str(t) for t in cycle_diapers["diaper_type"])
 
-    # Fallback morning start if Night wake wasn't logged yet (uses earliest logged feed/diaper/nap start today)
     effective_wake_dt = first_wake_dt
     if not effective_wake_dt:
         candidates = []
@@ -646,9 +696,12 @@ def render_live_war_room():
         if not curr_ww_moods.empty:
             recent_mood_event = curr_ww_moods.iloc[0]
 
-    slot_targets, cal_note, best_calm_act, best_bored_act, action_leaderboard, overnight_insights, cross_correlations = analyze_intelligence(
-        hist_sleep_df, hist_mood_df, hist_feed_df, hist_diaper_df
-    )
+    (
+        slot_targets, cal_note, best_calm_act, best_bored_act,
+        action_leaderboard, overnight_insights, cross_correlations,
+        learned_day_feed_gap, learned_night_feed_gap, learned_diaper_gap
+    ) = analyze_intelligence(hist_sleep_df, hist_mood_df, hist_feed_df, hist_diaper_df)
+
     target_ww, target_label, target_val, pace_label = evaluate_day_trajectory(
         active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now
     )
@@ -662,6 +715,24 @@ def render_live_war_room():
             if "Sweet Spot" in target_label or "Bedtime" in target_label:
                 target_val = "Now (Wind Down)"
 
+    # Dynamic Hunger Threshold & Next Feed Clock Prediction
+    is_overnight_hours = (now.hour >= 19 or now.hour < 6)
+    if last_feed_type == "Top-Off / Snack":
+        hunger_threshold = max(85, int(learned_day_feed_gap * 0.72))
+    else:
+        hunger_threshold = learned_night_feed_gap if is_overnight_hours else learned_day_feed_gap
+
+    if active_feed:
+        next_feed_str = "Feeding"
+    elif last_feed_end_dt:
+        next_feed_dt = last_feed_end_dt + timedelta(minutes=hunger_threshold)
+        if now >= next_feed_dt:
+            next_feed_str = "Due Now"
+        else:
+            next_feed_str = next_feed_dt.strftime("%I:%M %p").lstrip("0")
+    else:
+        next_feed_str = "Log feed"
+
     st.title("🍼 Calvin Sleep & Mood War Room")
     st.caption(
         f"☀️ Wake: **{morning_wake_str}** • ⏱️ Awake today: **{fmt_hm(day_awake_mins)} / ~9h 15m** • "
@@ -672,21 +743,23 @@ def render_live_war_room():
     state_str = "Asleep" if active_sleep else ("Feeding" if active_feed else f"Awake ({mins_awake}m)")
     is_night_display = (now.hour >= 19 or now.hour < 6) or (active_sleep and active_sleep["sleep_type"] == "Night")
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("State", state_str)
     if is_night_display:
         night_hrs = round(total_night_mins / 60, 1)
         c2.metric("Night Sleep", f"{night_hrs}h", delta=f"{night_wakes_count} wakes")
     else:
-        c2.metric("Day Sleep", f"{total_day_mins}m / 195m", delta=f"{naps_today_count} naps ({pace_label.split(' ')[0]})")
+        c2.metric("Day Sleep", f"{total_day_mins}m / 195m", delta=f"{naps_today_count} naps")
     c3.metric(target_label, target_val)
+    c4.metric("Next Feed", next_feed_str, delta=f"~{hunger_threshold}m cycle")
 
     st.info(get_recommendation(
         active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins, naps_today_count, last_nap_mins, day_awake_mins,
         now, recent_mood_event, best_calm_act, best_bored_act, pace_label,
-        mins_since_feed, last_feed_type, mins_since_diaper, last_nap_rescued
+        mins_since_feed, last_feed_type, mins_since_diaper, last_nap_rescued,
+        hunger_threshold, learned_diaper_gap
     ))
-    st.caption(f"🧠 {cal_note} • Full feed threshold: ≥{learned_full_mins}m")
+    st.caption(f"🧠 {cal_note} • Full feed: ≥{learned_full_mins}m")
 
     # --- 1-TAP LIVE LOGGING ---
     col_a, col_b = st.columns(2)
