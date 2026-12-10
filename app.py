@@ -75,8 +75,8 @@ last_nap_mins = 0
 naps_today_count = 0
 
 if not hist_sleep_df.empty:
-    hist_sleep_df["start_dt"] = pd.to_datetime(hist_sleep_df["start_time"]).dt.tz_convert(TZ)
-    hist_sleep_df["end_dt"] = pd.to_datetime(hist_sleep_df["end_time"]).dt.tz_convert(TZ)
+    hist_sleep_df["start_dt"] = pd.to_datetime(hist_sleep_df["start_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
+    hist_sleep_df["end_dt"] = pd.to_datetime(hist_sleep_df["end_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
     hist_sleep_df["dur"] = (hist_sleep_df["end_dt"] - hist_sleep_df["start_dt"]).dt.total_seconds() / 60
 
     today_naps = hist_sleep_df[(hist_sleep_df["sleep_type"] == "Nap") & (hist_sleep_df["start_dt"] >= today_start)]
@@ -92,13 +92,12 @@ if not active_sleep and last_wake:
     mins_awake = max(0, int((now - last_end_dt).total_seconds() / 60))
 
 if not hist_mood_df.empty:
-    hist_mood_df["ts_dt"] = pd.to_datetime(hist_mood_df["timestamp"]).dt.tz_convert(TZ)
+    hist_mood_df["ts_dt"] = pd.to_datetime(hist_mood_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
 
 # --- HELPER: CALCULATE MINS AWAKE AT ANY HISTORICAL TIMESTAMP ---
 def get_mins_awake_at(target_dt, sleep_df):
     if sleep_df.empty:
         return 0
-    # If he was asleep during target_dt, return 0
     during_sleep = sleep_df[(sleep_df["start_dt"] <= target_dt) & (sleep_df["end_dt"] > target_dt)]
     if not during_sleep.empty:
         return 0
