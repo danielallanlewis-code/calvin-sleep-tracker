@@ -48,51 +48,6 @@ def get_db():
     return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
 
 db = get_db()
-now = datetime.now(TZ)
-
-# --- FETCH CURRENT & 7-DAY ROLLING STATE ---
-active_res = db.table("sleep_logs").select("*").is_("end_time", "null").order("id", desc=True).limit(1).execute()
-active_sleep = active_res.data[0] if active_res.data else None
-
-last_wake_res = db.table("sleep_logs").select("*").not_.is_("end_time", "null").order("end_time", desc=True).limit(1).execute()
-last_wake = last_wake_res.data[0] if last_wake_res.data else None
-
-today_start = now.replace(hour=6, minute=0, second=0, microsecond=0)
-if now.hour < 6:
-    today_start -= timedelta(days=1)
-
-seven_days_ago_iso = (now - timedelta(days=7)).isoformat()
-
-hist_sleep_res = db.table("sleep_logs").select("*").gte("start_time", seven_days_ago_iso).not_.is_("end_time", "null").order("start_time", desc=False).execute()
-hist_sleep_df = pd.DataFrame(hist_sleep_res.data)
-
-hist_mood_res = db.table("mood_logs").select("*").gte("timestamp", seven_days_ago_iso).order("timestamp", desc=True).execute()
-hist_mood_df = pd.DataFrame(hist_mood_res.data)
-
-# --- PROCESS TODAY'S METRICS ---
-total_day_mins = 0
-last_nap_mins = 0
-naps_today_count = 0
-
-if not hist_sleep_df.empty:
-    hist_sleep_df["start_dt"] = pd.to_datetime(hist_sleep_df["start_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
-    hist_sleep_df["end_dt"] = pd.to_datetime(hist_sleep_df["end_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
-    hist_sleep_df["dur"] = (hist_sleep_df["end_dt"] - hist_sleep_df["start_dt"]).dt.total_seconds() / 60
-
-    today_naps = hist_sleep_df[(hist_sleep_df["sleep_type"] == "Nap") & (hist_sleep_df["start_dt"] >= today_start)]
-    if not today_naps.empty:
-        total_day_mins = int(today_naps["dur"].sum())
-        last_nap_mins = int(today_naps.iloc[-1]["dur"])
-        naps_today_count = len(today_naps)
-
-mins_awake = 0
-last_end_dt = None
-if not active_sleep and last_wake:
-    last_end_dt = datetime.fromisoformat(last_wake["end_time"]).astimezone(TZ)
-    mins_awake = max(0, int((now - last_end_dt).total_seconds() / 60))
-
-if not hist_mood_df.empty:
-    hist_mood_df["ts_dt"] = pd.to_datetime(hist_mood_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
 
 # --- HELPER: CALCULATE MINS AWAKE AT ANY HISTORICAL TIMESTAMP ---
 def get_mins_awake_at(target_dt, sleep_df):
@@ -107,22 +62,12 @@ def get_mins_awake_at(target_dt, sleep_df):
     latest_wake = prior_wakes["end_dt"].max()
     return max(0, int((target_dt - latest_wake).total_seconds() / 60))
 
-# --- CHECK ACTIVE MOOD EVENT IN CURRENT WAKE WINDOW ---
-recent_mood_event = None
-if not active_sleep and last_end_dt and not hist_mood_df.empty:
-    curr_ww_moods = hist_mood_df[
-        (hist_mood_df["ts_dt"] >= last_end_dt)
-        & (hist_mood_df["ts_dt"] >= now - timedelta(minutes=25))
-    ]
-    if not curr_ww_moods.empty:
-        recent_mood_event = curr_ww_moods.iloc[0]
-
-# --- 7-DAY INTERVENTION & CALIBRATION ENGINE ---
-def analyze_intelligence(sleep_df, mood_df):
-    base_standard_ww = 120
-    base_short_ww = 105
+# --- PROGRESSIVE 5-MONTH INTELLIGENCE ENGINE ---
+def analyze_intelligence(sleep_df, mood_df, today_start):
+    # Progressive defaults for ~5-month-old (Nap 1 -> Nap 2 -> Nap 3+ -> Bedtime)
+    slot_targets = {1: 110, 2: 125, 3: 135, "bed": 155}
     sample_count = 0
-    calibration_note = "Baseline rule (120m standard / 105m post-short nap)"
+    calibration_note = "5-mo progressive baseline (110m → 125m → 135m → 155m bed)"
     best_calm_action = "Dark Bathroom + Fan"
     best_boredom_action = "Outside / Fresh Air Reset"
     action_stats = []
@@ -134,40 +79,48 @@ def analyze_intelligence(sleep_df, mood_df):
 
     if not sleep_df.empty and len(sleep_df) >= 2:
         df = sleep_df.sort_values("start_dt").reset_index(drop=True)
-        clean_wws = []
-        short_recovery_wws = []
+        df["sleep_day"] = (df["start_dt"] - timedelta(hours=6)).dt.date
+        slot_samples = {1: [], 2: [], 3: [], "bed": []}
 
-        for i in range(1, len(df)):
-            prev_row = df.iloc[i - 1]
-            curr_row = df.iloc[i]
-            if curr_row["sleep_type"] != "Nap":
-                continue
-            ww = (curr_row["start_dt"] - prev_row["end_dt"]).total_seconds() / 60
-            if not (60 <= ww <= 180):
-                continue
+        for day_val, day_grp in df.groupby("sleep_day"):
+            day_grp = day_grp.sort_values("start_dt").reset_index(drop=True)
+            nap_num = 0
+            for i in range(1, len(day_grp)):
+                prev_row = day_grp.iloc[i - 1]
+                curr_row = day_grp.iloc[i]
+                ww = (curr_row["start_dt"] - prev_row["end_dt"]).total_seconds() / 60
+                if not (65 <= ww <= 195):
+                    continue
 
-            had_meltdown = any(
-                abs((curr_row["start_dt"] - m_ts).total_seconds()) <= 1800
-                for m_ts in overtired_times
+                had_meltdown = any(
+                    abs((curr_row["start_dt"] - m_ts).total_seconds()) <= 1800
+                    for m_ts in overtired_times
+                )
+                if had_meltdown:
+                    continue
+
+                if curr_row["sleep_type"] == "Nap":
+                    nap_num += 1
+                    bucket = 1 if nap_num == 1 else (2 if nap_num == 2 else 3)
+                    slot_samples[bucket].append(ww)
+                elif curr_row["sleep_type"] == "Night" and curr_row["start_dt"].hour >= 17:
+                    slot_samples["bed"].append(ww)
+
+        total_learned = sum(len(v) for v in slot_samples.values())
+        sample_count = total_learned
+        updated_any = False
+        bounds = {1: (90, 135), 2: (105, 150), 3: (115, 160), "bed": (130, 180)}
+        for k, vals in slot_samples.items():
+            if len(vals) >= 2:
+                lo, hi = bounds[k]
+                slot_targets[k] = max(lo, min(hi, int(pd.Series(vals).median())))
+                updated_any = True
+
+        if updated_any:
+            calibration_note = (
+                f"Calibrated ({sample_count} clean windows): "
+                f"N1 {slot_targets[1]}m → N2 {slot_targets[2]}m → N3+ {slot_targets[3]}m → Bed {slot_targets['bed']}m"
             )
-            if had_meltdown:
-                continue
-
-            if prev_row["sleep_type"] == "Nap" and prev_row["dur"] < 35:
-                short_recovery_wws.append(ww)
-            else:
-                clean_wws.append(ww)
-
-        sample_count = len(clean_wws) + len(short_recovery_wws)
-        if len(clean_wws) >= 3:
-            learned_std = int(pd.Series(clean_wws).median())
-            base_standard_ww = max(95, min(150, learned_std))
-            if len(short_recovery_wws) >= 2:
-                learned_short = int(pd.Series(short_recovery_wws).median())
-                base_short_ww = max(85, min(base_standard_ww - 10, learned_short))
-            else:
-                base_short_ww = max(85, base_standard_ww - 15)
-            calibration_note = f"Auto-calibrated from {sample_count} clean 7-day naps ({base_standard_ww}m std / {base_short_ww}m short)"
 
     if not mood_df.empty:
         valid_m = mood_df[mood_df["action_taken"].fillna("").str.strip() != ""].copy()
@@ -212,48 +165,69 @@ def analyze_intelligence(sleep_df, mood_df):
 
             action_stats = stats_df.drop(columns=["_score"]).to_dict("records")
 
-    return base_standard_ww, base_short_ww, calibration_note, best_calm_action, best_boredom_action, action_stats
+    return slot_targets, calibration_note, best_calm_action, best_boredom_action, action_stats
 
-std_ww, short_ww, cal_note, best_calm_act, best_bored_act, action_leaderboard = analyze_intelligence(hist_sleep_df, hist_mood_df)
-target_ww = short_ww if (0 < last_nap_mins < 35) else std_ww
+# --- 3-VS-4 NAP DAY TRAJECTORY & TARGET PREDICTOR ---
+def evaluate_day_trajectory(active_sleep, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now):
+    cutoff_dt = now.replace(hour=17, minute=35, second=0, microsecond=0)
+    next_nap_num = naps_today_count + 1
+    bucket = 1 if next_nap_num == 1 else (2 if next_nap_num == 2 else 3)
+    base_ww = slot_targets[bucket]
 
-if recent_mood_event is not None and recent_mood_event["mood_tag"] == "Crib Dance / Wired":
-    target_ww += 15
+    # Compress by 15m if previous nap was a short catnap (<35m)
+    if 0 < last_nap_mins < 35 and naps_today_count > 0:
+        base_ww = max(85, base_ww - 15)
 
-# --- LIVE NEXT NAP / BEDTIME PREDICTOR ---
-def get_next_target_label(active_sleep, last_end_dt, target_ww, total_day_mins, now):
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         if active_sleep["sleep_type"] == "Nap":
-            max_cap = min(90, max(20, 180 - total_day_mins))
+            max_cap = min(90, max(20, 195 - total_day_mins))
             cap_time = start_dt + timedelta(minutes=max_cap)
-            return "Max Cap", cap_time.strftime("%I:%M %p").lstrip("0")
-        return "Night Mode", "Target 6:30–7:30 AM"
+            pace = "3-Nap Pace" if (naps_today_count <= 2 and total_day_mins >= 60) else "4-Nap Bridge"
+            return base_ww, "Max Cap", cap_time.strftime("%I:%M %p").lstrip("0"), pace
+        return slot_targets["bed"], "Night Mode", "Target 6:30–7:30 AM", "Overnight"
 
     if not last_end_dt:
-        return "Next Target", "Log wake time"
+        return base_ww, "Next Target", "Log wake time", "Awaiting Wake"
 
-    ideal_nap_dt = last_end_dt + timedelta(minutes=target_ww)
-    cutoff_dt = now.replace(hour=17, minute=35, second=0, microsecond=0)
+    ideal_nap_dt = last_end_dt + timedelta(minutes=base_ww)
+    rem_budget = max(0, 195 - total_day_mins)
 
-    if ideal_nap_dt >= cutoff_dt or now >= cutoff_dt:
-        return "Target Bedtime", "7:15–7:45 PM"
+    # Decide if today is a 3-nap day or needs a 4th catnap bridge
+    if ideal_nap_dt >= cutoff_dt or now >= cutoff_dt or rem_budget < 25:
+        bed_ww = slot_targets["bed"]
+        if 0 < last_nap_mins < 35:
+            bed_ww = max(120, bed_ww - 20)
+        proj_bed = last_end_dt + timedelta(minutes=bed_ww)
+        # Clamp bedtime to realistic 6:45 PM – 8:00 PM window
+        earliest_bed = now.replace(hour=18, minute=45, second=0, microsecond=0)
+        latest_bed = now.replace(hour=20, minute=0, second=0, microsecond=0)
+        proj_bed = max(earliest_bed, min(latest_bed, proj_bed))
+        pace_label = f"{naps_today_count}-Nap Day (Final Stretch)"
+        return bed_ww, "Target Bedtime", proj_bed.strftime("%I:%M %p").lstrip("0"), pace_label
 
-    return "Sweet Spot Nap", ideal_nap_dt.strftime("%I:%M %p").lstrip("0")
+    if naps_today_count < 2:
+        pace_label = "3-Nap Pace" if (last_nap_mins >= 45 or naps_today_count == 0) else "4-Nap Watch (Short N1)"
+    elif naps_today_count == 2:
+        pace_label = "3-Nap Day" if total_day_mins >= 95 else "4-Nap Bridge Day"
+    else:
+        pace_label = "4-Nap Catnap Bridge"
+
+    return base_ww, f"Sweet Spot N{next_nap_num}", ideal_nap_dt.strftime("%I:%M %p").lstrip("0"), pace_label
 
 # --- MOOD-AWARE RECOMMENDATION ENGINE ---
-def get_recommendation(active_sleep, mins_awake, target_ww, total_day_mins, now, recent_mood, best_calm, best_bored):
+def get_recommendation(active_sleep, mins_awake, target_ww, total_day_mins, naps_today_count, now, recent_mood, best_calm, best_bored, pace_label):
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         asleep_mins = max(0, int((now - start_dt).total_seconds() / 60))
         if active_sleep["sleep_type"] == "Nap":
             if asleep_mins >= 90:
                 return "⏰ **Wake Gently:** Hit 90-min single-nap cap to protect tonight's sleep pressure."
-            if total_day_mins + asleep_mins >= 175:
-                return "🛑 **Cap Nap Soon:** Total day sleep is near ~3 hrs. Wake gently to prevent a split night."
+            if total_day_mins + asleep_mins >= 190:
+                return "🛑 **Cap Nap Soon:** Total day sleep is near ~3h 15m. Wake gently to prevent a split night."
             if 18 <= asleep_mins <= 32:
                 return "👀 **Cycle Transition Zone:** Pause 5 mins if he stirs. If rescuing, cap attempt at 10–15 mins."
-        return f"💤 **Currently Asleep ({asleep_mins}m):** Hold steady."
+        return f"💤 **Currently Asleep ({asleep_mins}m):** Hold steady ({pace_label})."
 
     if recent_mood is not None:
         m_tag = recent_mood["mood_tag"]
@@ -274,243 +248,400 @@ def get_recommendation(active_sleep, mins_awake, target_ww, total_day_mins, now,
                 f"(Top reset: **{best_bored}**). Hold off on nap until **{target_ww - 10}m** awake."
             )
 
-    if now.hour >= 17 and now.minute >= 35:
-        return f"🌙 **Final Stretch ({mins_awake}m awake):** No naps after 5:35 PM. Target bedtime **7:15–7:45 PM**."
+    if "Final Stretch" in pace_label:
+        if mins_awake < target_ww - 15:
+            return f"🌙 **{pace_label} ({mins_awake}m / {target_ww}m WW):** Keep evening calm; start bedtime routine in **{target_ww - 15 - mins_awake}m**."
+        return f"🛏️ **Bedtime Routine Window ({mins_awake}m awake):** Start bath/feed/dark wind-down now to hit target bedtime."
+
     if mins_awake < 80:
-        return f"🔄 **Change Scenery ({mins_awake}m / {target_ww}m WW):** Too early for a nap. Try **{best_bored}**."
+        return f"🔄 **Change Scenery ({mins_awake}m / {target_ww}m WW • {pace_label}):** Too early for a nap. Try **{best_bored}**."
     if 80 <= mins_awake < target_ww - 10:
         return f"⚡ **Watch Boredom vs. Tired ({mins_awake}m / {target_ww}m WW):** Lower stimulation; wind-down starts in **{target_ww - 10 - mins_awake}m**."
     if target_ww - 10 <= mins_awake <= target_ww + 5:
         return f"🎯 **Sweet Spot Window ({mins_awake}m awake):** Start 10-min dark wind-down now. Abort & reset outside if screeching past 5m."
     return f"🚨 **Overtired Risk ({mins_awake}m awake):** Past {target_ww}m target. Use **{best_calm}** or carrier/motion to settle."
 
-st.title("🍼 Calvin Sleep & Mood War Room")
-parent = st.radio("Logging as:", ["Daniel", "Ashley"], horizontal=True)
+# --- LIVE AUTO-REFRESHING DASHBOARD FRAGMENT (60s TICK) ---
+@st.fragment(run_every=60)
+def render_live_war_room():
+    now = datetime.now(TZ)
 
-target_label, target_val = get_next_target_label(active_sleep, last_end_dt, target_ww, total_day_mins, now)
+    active_res = db.table("sleep_logs").select("*").is_("end_time", "null").order("id", desc=True).limit(1).execute()
+    active_sleep = active_res.data[0] if active_res.data else None
 
-c1, c2, c3 = st.columns(3)
-c1.metric("State", "Asleep" if active_sleep else f"Awake ({mins_awake}m)")
-c2.metric("Day Sleep", f"{total_day_mins}m / 180m", delta=f"{naps_today_count} naps")
-c3.metric(target_label, target_val)
+    last_wake_res = db.table("sleep_logs").select("*").not_.is_("end_time", "null").order("end_time", desc=True).limit(1).execute()
+    last_wake = last_wake_res.data[0] if last_wake_res.data else None
 
-st.info(get_recommendation(active_sleep, mins_awake, target_ww, total_day_mins, now, recent_mood_event, best_calm_act, best_bored_act))
-st.caption(f"🧠 {cal_note}")
+    today_start = now.replace(hour=6, minute=0, second=0, microsecond=0)
+    if now.hour < 6:
+        today_start -= timedelta(days=1)
 
-# --- 1-TAP LIVE LOGGING ---
-col_a, col_b = st.columns(2)
-with col_a:
-    if not active_sleep:
-        sleep_kind = st.radio("Sleep Type", ["Nap", "Night"], horizontal=True)
-        if st.button("▶️ Fell Asleep Now", use_container_width=True, type="primary"):
-            db.table("sleep_logs").insert({
-                "sleep_type": sleep_kind,
-                "start_time": now.isoformat(),
-                "logged_by": parent
-            }).execute()
-            st.rerun()
-    else:
-        rescued = st.checkbox("Nap was rescued / extended")
-        if st.button("⏹️ Woke Up Now", use_container_width=True, type="primary"):
-            db.table("sleep_logs").update({
-                "end_time": now.isoformat(),
-                "rescued": rescued
-            }).eq("id", active_sleep["id"]).execute()
-            st.rerun()
+    seven_days_ago_iso = (now - timedelta(days=7)).isoformat()
 
-with col_b:
-    mood = st.selectbox("Mood / Event", MOOD_OPTIONS)
-    action = st.selectbox(
-        "Action taken (select or type custom)",
-        STANDARD_ACTIONS,
-        index=0,
-        accept_new_options=True
+    hist_sleep_res = db.table("sleep_logs").select("*").gte("start_time", seven_days_ago_iso).not_.is_("end_time", "null").order("start_time", desc=False).execute()
+    hist_sleep_df = pd.DataFrame(hist_sleep_res.data)
+
+    hist_mood_res = db.table("mood_logs").select("*").gte("timestamp", seven_days_ago_iso).order("timestamp", desc=True).execute()
+    hist_mood_df = pd.DataFrame(hist_mood_res.data)
+
+    total_day_mins = 0
+    last_nap_mins = 0
+    naps_today_count = 0
+    morning_wake_str = "Not logged"
+
+    if not hist_sleep_df.empty:
+        hist_sleep_df["start_dt"] = pd.to_datetime(hist_sleep_df["start_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
+        hist_sleep_df["end_dt"] = pd.to_datetime(hist_sleep_df["end_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
+        hist_sleep_df["dur"] = (hist_sleep_df["end_dt"] - hist_sleep_df["start_dt"]).dt.total_seconds() / 60
+
+        today_wakes = hist_sleep_df[hist_sleep_df["end_dt"] >= today_start].sort_values("end_dt")
+        if not today_wakes.empty:
+            morning_wake_str = today_wakes.iloc[0]["end_dt"].strftime("%I:%M %p").lstrip("0")
+
+        today_naps = hist_sleep_df[(hist_sleep_df["sleep_type"] == "Nap") & (hist_sleep_df["start_dt"] >= today_start)]
+        if not today_naps.empty:
+            total_day_mins = int(today_naps["dur"].sum())
+            last_nap_mins = int(today_naps.iloc[-1]["dur"])
+            naps_today_count = len(today_naps)
+
+    mins_awake = 0
+    last_end_dt = None
+    if not active_sleep and last_wake:
+        last_end_dt = datetime.fromisoformat(last_wake["end_time"]).astimezone(TZ)
+        mins_awake = max(0, int((now - last_end_dt).total_seconds() / 60))
+
+    if not hist_mood_df.empty:
+        hist_mood_df["ts_dt"] = pd.to_datetime(hist_mood_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
+
+    recent_mood_event = None
+    if not active_sleep and last_end_dt and not hist_mood_df.empty:
+        curr_ww_moods = hist_mood_df[
+            (hist_mood_df["ts_dt"] >= last_end_dt)
+            & (hist_mood_df["ts_dt"] >= now - timedelta(minutes=25))
+        ]
+        if not curr_ww_moods.empty:
+            recent_mood_event = curr_ww_moods.iloc[0]
+
+    slot_targets, cal_note, best_calm_act, best_bored_act, action_leaderboard = analyze_intelligence(
+        hist_sleep_df, hist_mood_df, today_start
     )
-    if st.button("📌 Log Mood Event", use_container_width=True):
-        db.table("mood_logs").insert({
-            "timestamp": now.isoformat(),
-            "mood_tag": mood,
-            "mins_awake": mins_awake,
-            "logged_by": parent,
-            "action_taken": action
-        }).execute()
-        st.rerun()
-
-# --- BACKDATE / CUSTOM TIME & UNDO EXPANDER ---
-with st.expander("⏱️ Log Past Event (Sleep / Mood) or Undo"):
-    mode = st.radio(
-        "What do you need to do?",
-        [
-            "Woke Up Earlier (Set Wake Time)",
-            "Fell Asleep Earlier (Start Active Timer)",
-            "Completed Past Nap / Night",
-            "Past Mood / Event (Backdate)",
-            "Undo / Delete Last Entry"
-        ],
-        horizontal=False
+    target_ww, target_label, target_val, pace_label = evaluate_day_trajectory(
+        active_sleep, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now
     )
 
-    if mode == "Undo / Delete Last Entry":
-        u_col1, u_col2 = st.columns(2)
-        with u_col1:
-            if st.button("↩️ Delete Last Sleep Log", use_container_width=True):
-                latest_s = db.table("sleep_logs").select("id").order("id", desc=True).limit(1).execute()
-                if latest_s.data:
-                    db.table("sleep_logs").delete().eq("id", latest_s.data[0]["id"]).execute()
-                    st.rerun()
-        with u_col2:
-            if st.button("↩️ Delete Last Mood Log", use_container_width=True):
-                latest_m = db.table("mood_logs").select("id").order("id", desc=True).limit(1).execute()
-                if latest_m.data:
-                    db.table("mood_logs").delete().eq("id", latest_m.data[0]["id"]).execute()
-                    st.rerun()
+    if recent_mood_event is not None and recent_mood_event["mood_tag"] == "Crib Dance / Wired":
+        target_ww += 15
+        if not active_sleep and last_end_dt and "Sweet Spot" in target_label:
+            target_val = (last_end_dt + timedelta(minutes=target_ww)).strftime("%I:%M %p").lstrip("0")
 
-    elif mode == "Past Mood / Event (Backdate)":
-        past_mood_t = st.time_input("Time mood / event happened", value=(now - timedelta(minutes=10)).time(), step=60)
-        past_mood_tag = st.selectbox("Mood / Event", MOOD_OPTIONS, key="past_mood_tag")
-        past_action = st.selectbox(
-            "Action taken (select or type custom)",
-            STANDARD_ACTIONS,
-            index=0,
-            accept_new_options=True,
-            key="past_action"
-        )
-        if st.button("Save Past Mood Event", use_container_width=True):
-            mood_dt = TZ.localize(datetime.combine(now.date(), past_mood_t))
-            if mood_dt > now:
-                mood_dt -= timedelta(days=1)
-            calc_mins_awake = get_mins_awake_at(mood_dt, hist_sleep_df)
-            db.table("mood_logs").insert({
-                "timestamp": mood_dt.isoformat(),
-                "mood_tag": past_mood_tag,
-                "mins_awake": calc_mins_awake,
-                "logged_by": parent,
-                "action_taken": past_action
-            }).execute()
-            st.rerun()
+    st.title("🍼 Calvin Sleep & Mood War Room")
+    st.caption(f"☀️ First wake: **{morning_wake_str}** • Trajectory: **{pace_label}** • Updated {now.strftime('%I:%M %p').lstrip('0')}")
+    parent = st.radio("Logging as:", ["Daniel", "Ashley"], horizontal=True)
 
-    else:
-        custom_type = st.radio("Type", ["Nap", "Night"], horizontal=True, key="custom_type")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("State", "Asleep" if active_sleep else f"Awake ({mins_awake}m)")
+    c2.metric("Day Sleep", f"{total_day_mins}m / 195m", delta=f"{naps_today_count} naps")
+    c3.metric(target_label, target_val)
 
-        if mode == "Woke Up Earlier (Set Wake Time)":
-            wake_t = st.time_input("Wake-up time", value=(now - timedelta(minutes=15)).time(), step=60)
-            rescued_custom = st.checkbox("Nap was rescued / extended", key="rescued_wake")
-            if st.button("Save Wake-Up Time", use_container_width=True):
-                wake_dt = TZ.localize(datetime.combine(now.date(), wake_t))
-                if wake_dt > now:
-                    wake_dt -= timedelta(days=1)
-                if active_sleep:
-                    db.table("sleep_logs").update({
-                        "end_time": wake_dt.isoformat(),
-                        "rescued": rescued_custom
-                    }).eq("id", active_sleep["id"]).execute()
-                else:
-                    db.table("sleep_logs").insert({
-                        "sleep_type": custom_type,
-                        "start_time": (wake_dt - timedelta(minutes=30)).isoformat(),
-                        "end_time": wake_dt.isoformat(),
-                        "rescued": rescued_custom,
-                        "logged_by": parent,
-                        "notes": "Manual wake-up baseline"
-                    }).execute()
-                st.rerun()
+    st.info(get_recommendation(
+        active_sleep, mins_awake, target_ww, total_day_mins, naps_today_count,
+        now, recent_mood_event, best_calm_act, best_bored_act, pace_label
+    ))
+    st.caption(f"🧠 {cal_note}")
 
-        elif mode == "Fell Asleep Earlier (Start Active Timer)":
-            start_t = st.time_input("Fell asleep at", value=(now - timedelta(minutes=10)).time(), step=60)
-            if st.button("Start Active Sleep from Time", use_container_width=True):
-                start_dt = TZ.localize(datetime.combine(now.date(), start_t))
-                if start_dt > now:
-                    start_dt -= timedelta(days=1)
-                if active_sleep:
-                    db.table("sleep_logs").update({
-                        "start_time": start_dt.isoformat(),
-                        "sleep_type": custom_type
-                    }).eq("id", active_sleep["id"]).execute()
-                else:
-                    db.table("sleep_logs").insert({
-                        "sleep_type": custom_type,
-                        "start_time": start_dt.isoformat(),
-                        "logged_by": parent
-                    }).execute()
-                st.rerun()
-
-        else:
-            c_start, c_end = st.columns(2)
-            past_start_t = c_start.time_input("Fell asleep", value=(now - timedelta(minutes=45)).time(), step=60)
-            past_end_t = c_end.time_input("Woke up", value=(now - timedelta(minutes=10)).time(), step=60)
-            rescued_past = st.checkbox("Nap was rescued / extended", key="rescued_past")
-            if st.button("Save Completed Sleep", use_container_width=True):
-                s_dt = TZ.localize(datetime.combine(now.date(), past_start_t))
-                e_dt = TZ.localize(datetime.combine(now.date(), past_end_t))
-                if e_dt > now:
-                    e_dt -= timedelta(days=1)
-                if s_dt > e_dt:
-                    s_dt -= timedelta(days=1)
+    # --- 1-TAP LIVE LOGGING ---
+    col_a, col_b = st.columns(2)
+    with col_a:
+        if not active_sleep:
+            sleep_kind = st.radio("Sleep Type", ["Nap", "Night"], horizontal=True)
+            if st.button("▶️ Fell Asleep Now", use_container_width=True, type="primary"):
                 db.table("sleep_logs").insert({
-                    "sleep_type": custom_type,
-                    "start_time": s_dt.isoformat(),
-                    "end_time": e_dt.isoformat(),
-                    "rescued": rescued_past,
+                    "sleep_type": sleep_kind,
+                    "start_time": now.isoformat(),
                     "logged_by": parent
                 }).execute()
                 st.rerun()
+            # 1-Tap Morning Wake Anchor if no wake logged yet today
+            if morning_wake_str == "Not logged":
+                if st.button("☀️ Morning Wake-Up Now", use_container_width=True):
+                    db.table("sleep_logs").insert({
+                        "sleep_type": "Night",
+                        "start_time": (now - timedelta(hours=10)).isoformat(),
+                        "end_time": now.isoformat(),
+                        "logged_by": parent,
+                        "notes": "1-tap morning wake anchor"
+                    }).execute()
+                    st.rerun()
+        else:
+            rescued = st.checkbox("Nap was rescued / extended")
+            if st.button("⏹️ Woke Up Now", use_container_width=True, type="primary"):
+                db.table("sleep_logs").update({
+                    "end_time": now.isoformat(),
+                    "rescued": rescued
+                }).eq("id", active_sleep["id"]).execute()
+                st.rerun()
 
-# --- TODAY'S TIMELINE ---
-st.subheader("Today's Sleep & Mood Log")
-
-if not hist_sleep_df.empty:
-    today_sleep_view = hist_sleep_df[hist_sleep_df["start_dt"] >= today_start].copy()
-    if not today_sleep_view.empty:
-        today_sleep_view["Window"] = (
-            today_sleep_view["start_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
-            + " – "
-            + today_sleep_view["end_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+    with col_b:
+        mood = st.selectbox("Mood / Event", MOOD_OPTIONS)
+        action = st.selectbox(
+            "Action taken (select or type custom)",
+            STANDARD_ACTIONS,
+            index=0,
+            accept_new_options=True
         )
-        today_sleep_view["Mins"] = today_sleep_view["dur"].astype(int)
-        st.dataframe(
-            today_sleep_view[["Window", "sleep_type", "Mins", "rescued", "logged_by"]],
-            use_container_width=True,
-            hide_index=True
+        if st.button("📌 Log Mood Event", use_container_width=True):
+            db.table("mood_logs").insert({
+                "timestamp": now.isoformat(),
+                "mood_tag": mood,
+                "mins_awake": mins_awake,
+                "logged_by": parent,
+                "action_taken": action
+            }).execute()
+            st.rerun()
+
+    # --- BACKDATE / EDIT / DELETE EXPANDER ---
+    with st.expander("⏱️ Log Past Event or Edit / Delete Entry"):
+        mode = st.radio(
+            "What do you need to do?",
+            [
+                "Woke Up Earlier (Set Wake Time)",
+                "Fell Asleep Earlier (Start Active Timer)",
+                "Completed Past Nap / Night",
+                "Log New Past Mood / Event",
+                "Edit or Delete Existing Entry"
+            ],
+            horizontal=False
         )
 
-if not hist_mood_df.empty:
-    today_mood_view = hist_mood_df[hist_mood_df["ts_dt"] >= today_start].copy()
-    if not today_mood_view.empty:
-        today_mood_view["Time"] = today_mood_view["ts_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
-        st.dataframe(
-            today_mood_view[["Time", "mood_tag", "mins_awake", "logged_by", "action_taken"]],
-            use_container_width=True,
-            hide_index=True
-        )
-    else:
-        st.caption("No mood events logged yet today.")
-else:
-    st.caption("No mood events logged yet today.")
+        if mode == "Edit or Delete Existing Entry":
+            edit_target = st.radio("Which log?", ["Mood / Event Log", "Sleep Log"], horizontal=True)
 
-# --- 7-DAY PATTERN & RESCUE INTELLIGENCE ---
-with st.expander("🧠 7-Day Pattern & Rescue Insights"):
-    if not hist_sleep_df.empty:
-        naps_7d = hist_sleep_df[hist_sleep_df["sleep_type"] == "Nap"]
-        if not naps_7d.empty:
-            avg_nap = int(naps_7d["dur"].mean())
-            rescued_naps = naps_7d[naps_7d["rescued"] == True]
-            unrescued_naps = naps_7d[naps_7d["rescued"] == False]
+            if edit_target == "Mood / Event Log":
+                if not hist_mood_df.empty:
+                    today_m = hist_mood_df[hist_mood_df["ts_dt"] >= today_start].copy()
+                    if not today_m.empty:
+                        m_options = {
+                            f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — {row['mood_tag']} ({row['action_taken']})": row
+                            for _, row in today_m.iterrows()
+                        }
+                        selected_m_label = st.selectbox("Select mood entry", list(m_options.keys()))
+                        sel_m = m_options[selected_m_label]
 
-            i1, i2 = st.columns(2)
-            i1.metric("7-Day Avg Nap", f"{avg_nap}m", delta=f"{len(naps_7d)} logged")
-            if not rescued_naps.empty and not unrescued_naps.empty:
-                rescue_gain = int(rescued_naps["dur"].mean() - unrescued_naps["dur"].mean())
-                i2.metric("Rescue Gain", f"+{rescue_gain}m", delta=f"{len(rescued_naps)} rescued")
+                        new_m_time = st.time_input("Time", value=sel_m["ts_dt"].time(), step=60, key="edit_m_time")
+                        m_idx = MOOD_OPTIONS.index(sel_m["mood_tag"]) if sel_m["mood_tag"] in MOOD_OPTIONS else 0
+                        new_m_tag = st.selectbox("Mood / Event", MOOD_OPTIONS, index=m_idx, key="edit_m_tag")
+
+                        act_list = STANDARD_ACTIONS if sel_m["action_taken"] in STANDARD_ACTIONS else [sel_m["action_taken"]] + STANDARD_ACTIONS
+                        a_idx = act_list.index(sel_m["action_taken"]) if sel_m["action_taken"] in act_list else 0
+                        new_m_act = st.selectbox("Action taken", act_list, index=a_idx, accept_new_options=True, key="edit_m_act")
+
+                        eb1, eb2 = st.columns(2)
+                        if eb1.button("💾 Update Mood Entry", use_container_width=True, type="primary"):
+                            upd_dt = TZ.localize(datetime.combine(now.date(), new_m_time))
+                            if upd_dt > now:
+                                upd_dt -= timedelta(days=1)
+                            upd_awake = get_mins_awake_at(upd_dt, hist_sleep_df)
+                            db.table("mood_logs").update({
+                                "timestamp": upd_dt.isoformat(),
+                                "mood_tag": new_m_tag,
+                                "mins_awake": upd_awake,
+                                "action_taken": new_m_act
+                            }).eq("id", int(sel_m["id"])).execute()
+                            st.rerun()
+                        if eb2.button("🗑️ Delete Mood Entry", use_container_width=True):
+                            db.table("mood_logs").delete().eq("id", int(sel_m["id"])).execute()
+                            st.rerun()
+                    else:
+                        st.caption("No mood entries logged today to edit.")
+                else:
+                    st.caption("No mood entries available.")
+
             else:
-                i2.metric("Rescued Naps", f"{len(rescued_naps)}", delta="Keep logging to compare")
-    else:
-        st.caption("Log a few naps to unlock 7-day sleep trends.")
+                if not hist_sleep_df.empty:
+                    today_s = hist_sleep_df[hist_sleep_df["start_dt"] >= today_start].copy()
+                    if not today_s.empty:
+                        s_options = {
+                            f"{row['start_dt'].strftime('%I:%M %p').lstrip('0')} – {row['end_dt'].strftime('%I:%M %p').lstrip('0')} ({row['sleep_type']}, {int(row['dur'])}m)": row
+                            for _, row in today_s.iterrows()
+                        }
+                        selected_s_label = st.selectbox("Select sleep entry", list(s_options.keys()))
+                        sel_s = s_options[selected_s_label]
 
-    if action_leaderboard:
-        st.markdown("**Intervention Effectiveness Leaderboard (7-Day Conversion):**")
-        st.dataframe(pd.DataFrame(action_leaderboard), use_container_width=True, hide_index=True)
+                        sc1, sc2 = st.columns(2)
+                        new_s_start = sc1.time_input("Fell asleep", value=sel_s["start_dt"].time(), step=60, key="edit_s_start")
+                        new_s_end = sc2.time_input("Woke up", value=sel_s["end_dt"].time(), step=60, key="edit_s_end")
+                        new_s_rescued = st.checkbox("Nap was rescued / extended", value=bool(sel_s["rescued"]), key="edit_s_rescued")
+
+                        sb1, sb2 = st.columns(2)
+                        if sb1.button("💾 Update Sleep Entry", use_container_width=True, type="primary"):
+                            upd_s_dt = TZ.localize(datetime.combine(now.date(), new_s_start))
+                            upd_e_dt = TZ.localize(datetime.combine(now.date(), new_s_end))
+                            if upd_e_dt > now:
+                                upd_e_dt -= timedelta(days=1)
+                            if upd_s_dt > upd_e_dt:
+                                upd_s_dt -= timedelta(days=1)
+                            db.table("sleep_logs").update({
+                                "start_time": upd_s_dt.isoformat(),
+                                "end_time": upd_e_dt.isoformat(),
+                                "rescued": new_s_rescued
+                            }).eq("id", int(sel_s["id"])).execute()
+                            st.rerun()
+                        if sb2.button("🗑️ Delete Sleep Entry", use_container_width=True):
+                            db.table("sleep_logs").delete().eq("id", int(sel_s["id"])).execute()
+                            st.rerun()
+                    else:
+                        st.caption("No completed sleep entries logged today to edit.")
+                else:
+                    st.caption("No sleep entries available.")
+
+        elif mode == "Log New Past Mood / Event":
+            past_mood_t = st.time_input("Time mood / event happened", value=(now - timedelta(minutes=10)).time(), step=60)
+            past_mood_tag = st.selectbox("Mood / Event", MOOD_OPTIONS, key="past_mood_tag")
+            past_action = st.selectbox(
+                "Action taken (select or type custom)",
+                STANDARD_ACTIONS,
+                index=0,
+                accept_new_options=True,
+                key="past_action"
+            )
+            if st.button("Save Past Mood Event", use_container_width=True):
+                mood_dt = TZ.localize(datetime.combine(now.date(), past_mood_t))
+                if mood_dt > now:
+                    mood_dt -= timedelta(days=1)
+                calc_mins_awake = get_mins_awake_at(mood_dt, hist_sleep_df)
+                db.table("mood_logs").insert({
+                    "timestamp": mood_dt.isoformat(),
+                    "mood_tag": past_mood_tag,
+                    "mins_awake": calc_mins_awake,
+                    "logged_by": parent,
+                    "action_taken": past_action
+                }).execute()
+                st.rerun()
+
+        else:
+            custom_type = st.radio("Type", ["Nap", "Night"], horizontal=True, key="custom_type")
+
+            if mode == "Woke Up Earlier (Set Wake Time)":
+                wake_t = st.time_input("Wake-up time", value=(now - timedelta(minutes=15)).time(), step=60)
+                rescued_custom = st.checkbox("Nap was rescued / extended", key="rescued_wake")
+                if st.button("Save Wake-Up Time", use_container_width=True):
+                    wake_dt = TZ.localize(datetime.combine(now.date(), wake_t))
+                    if wake_dt > now:
+                        wake_dt -= timedelta(days=1)
+                    if active_sleep:
+                        db.table("sleep_logs").update({
+                            "end_time": wake_dt.isoformat(),
+                            "rescued": rescued_custom
+                        }).eq("id", active_sleep["id"]).execute()
+                    else:
+                        db.table("sleep_logs").insert({
+                            "sleep_type": custom_type,
+                            "start_time": (wake_dt - timedelta(minutes=30)).isoformat(),
+                            "end_time": wake_dt.isoformat(),
+                            "rescued": rescued_custom,
+                            "logged_by": parent,
+                            "notes": "Manual wake-up baseline"
+                        }).execute()
+                    st.rerun()
+
+            elif mode == "Fell Asleep Earlier (Start Active Timer)":
+                start_t = st.time_input("Fell asleep at", value=(now - timedelta(minutes=10)).time(), step=60)
+                if st.button("Start Active Sleep from Time", use_container_width=True):
+                    start_dt = TZ.localize(datetime.combine(now.date(), start_t))
+                    if start_dt > now:
+                        start_dt -= timedelta(days=1)
+                    if active_sleep:
+                        db.table("sleep_logs").update({
+                            "start_time": start_dt.isoformat(),
+                            "sleep_type": custom_type
+                        }).eq("id", active_sleep["id"]).execute()
+                    else:
+                        db.table("sleep_logs").insert({
+                            "sleep_type": custom_type,
+                            "start_time": start_dt.isoformat(),
+                            "logged_by": parent
+                        }).execute()
+                    st.rerun()
+
+            else:
+                c_start, c_end = st.columns(2)
+                past_start_t = c_start.time_input("Fell asleep", value=(now - timedelta(minutes=45)).time(), step=60)
+                past_end_t = c_end.time_input("Woke up", value=(now - timedelta(minutes=10)).time(), step=60)
+                rescued_past = st.checkbox("Nap was rescued / extended", key="rescued_past")
+                if st.button("Save Completed Sleep", use_container_width=True):
+                    s_dt = TZ.localize(datetime.combine(now.date(), past_start_t))
+                    e_dt = TZ.localize(datetime.combine(now.date(), past_end_t))
+                    if e_dt > now:
+                        e_dt -= timedelta(days=1)
+                    if s_dt > e_dt:
+                        s_dt -= timedelta(days=1)
+                    db.table("sleep_logs").insert({
+                        "sleep_type": custom_type,
+                        "start_time": s_dt.isoformat(),
+                        "end_time": e_dt.isoformat(),
+                        "rescued": rescued_past,
+                        "logged_by": parent
+                    }).execute()
+                    st.rerun()
+
+    # --- TODAY'S TIMELINE ---
+    st.subheader("Today's Sleep & Mood Log")
+
+    if not hist_sleep_df.empty:
+        today_sleep_view = hist_sleep_df[hist_sleep_df["start_dt"] >= today_start].copy()
+        if not today_sleep_view.empty:
+            today_sleep_view["Window"] = (
+                today_sleep_view["start_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+                + " – "
+                + today_sleep_view["end_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+            )
+            today_sleep_view["Mins"] = today_sleep_view["dur"].astype(int)
+            st.dataframe(
+                today_sleep_view[["Window", "sleep_type", "Mins", "rescued", "logged_by"]],
+                use_container_width=True,
+                hide_index=True
+            )
 
     if not hist_mood_df.empty:
-        fussy_rows = hist_mood_df[hist_mood_df["mood_tag"] == "Fussy / Bored"]
-        if not fussy_rows.empty:
-            st.caption(f"Avg boredom/fuss onset: **{int(fussy_rows['mins_awake'].mean())}m** awake (before true sleepiness).")
+        today_mood_view = hist_mood_df[hist_mood_df["ts_dt"] >= today_start].copy()
+        if not today_mood_view.empty:
+            today_mood_view["Time"] = today_mood_view["ts_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+            st.dataframe(
+                today_mood_view[["Time", "mood_tag", "mins_awake", "logged_by", "action_taken"]],
+                use_container_width=True,
+                hide_index=True
+            )
+        else:
+            st.caption("No mood events logged yet today.")
+    else:
+        st.caption("No mood events logged yet today.")
+
+    # --- 7-DAY PATTERN & RESCUE INTELLIGENCE ---
+    with st.expander("🧠 7-Day Pattern & Rescue Insights"):
+        if not hist_sleep_df.empty:
+            naps_7d = hist_sleep_df[hist_sleep_df["sleep_type"] == "Nap"]
+            if not naps_7d.empty:
+                avg_nap = int(naps_7d["dur"].mean())
+                rescued_naps = naps_7d[naps_7d["rescued"] == True]
+                unrescued_naps = naps_7d[naps_7d["rescued"] == False]
+
+                i1, i2 = st.columns(2)
+                i1.metric("7-Day Avg Nap", f"{avg_nap}m", delta=f"{len(naps_7d)} logged")
+                if not rescued_naps.empty and not unrescued_naps.empty:
+                    rescue_gain = int(rescued_naps["dur"].mean() - unrescued_naps["dur"].mean())
+                    i2.metric("Rescue Gain", f"+{rescue_gain}m", delta=f"{len(rescued_naps)} rescued")
+                else:
+                    i2.metric("Rescued Naps", f"{len(rescued_naps)}", delta="Keep logging to compare")
+        else:
+            st.caption("Log a few naps to unlock 7-day sleep trends.")
+
+        if action_leaderboard:
+            st.markdown("**Intervention Effectiveness Leaderboard (7-Day Conversion):**")
+            st.dataframe(pd.DataFrame(action_leaderboard), use_container_width=True, hide_index=True)
+
+        if not hist_mood_df.empty:
+            fussy_rows = hist_mood_df[hist_mood_df["mood_tag"] == "Fussy / Bored"]
+            if not fussy_rows.empty:
+                st.caption(f"Avg boredom/fuss onset: **{int(fussy_rows['mins_awake'].mean())}m** awake (before true sleepiness).")
+
+render_live_war_room()
