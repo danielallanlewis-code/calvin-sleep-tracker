@@ -22,10 +22,11 @@ STANDARD_ACTIONS = [
 MOOD_OPTIONS = [
     "Fussy / Bored",
     "Cortisol Screech",
-    "Crib Dance / Wired",
-    "Night Party (Awake)",
-    "Happy / Content"
+    "Wired / Fighting Sleep"
 ]
+
+# Legacy tag mapping so older logs still calibrate properly
+WIRED_TAGS = {"Wired / Fighting Sleep", "Crib Dance / Wired", "Night Party (Awake)"}
 
 # --- AUTO-CLASSIFY FEED BY WINDOW DURATION & TIME OF DAY ---
 def classify_feed(start_dt, end_dt, learned_full_mins=10):
@@ -71,7 +72,7 @@ def get_mins_awake_at(target_dt, sleep_df):
     latest_wake = prior_wakes["end_dt"].max()
     return max(0, int((target_dt - latest_wake).total_seconds() / 60))
 
-# --- PROGRESSIVE 5-MONTH INTELLIGENCE ENGINE ---
+# --- PROGRESSIVE 5-MONTH + OVERNIGHT CORRELATION ENGINE ---
 def analyze_intelligence(sleep_df, mood_df):
     slot_targets = {1: 110, 2: 125, 3: 135, "bed": 155}
     sample_count = 0
@@ -79,10 +80,11 @@ def analyze_intelligence(sleep_df, mood_df):
     best_calm_action = "Dark Bathroom + Fan"
     best_boredom_action = "Outside / Fresh Air Reset"
     action_stats = []
+    overnight_insights = []
 
     overtired_times = []
     if not mood_df.empty:
-        overtired_df = mood_df[mood_df["mood_tag"].isin(["Cortisol Screech", "Crib Dance / Wired"])]
+        overtired_df = mood_df[mood_df["mood_tag"].isin({"Cortisol Screech"} | WIRED_TAGS)]
         overtired_times = overtired_df["ts_dt"].tolist()
 
     if not sleep_df.empty and len(sleep_df) >= 2:
@@ -113,6 +115,24 @@ def analyze_intelligence(sleep_df, mood_df):
                     slot_samples[bucket].append(ww)
                 elif curr_row["sleep_type"] == "Night" and curr_row["start_dt"].hour >= 17:
                     slot_samples["bed"].append(ww)
+
+            # Overnight correlation: check if night sleep had false start (<=45m first stretch)
+            day_naps = day_grp[day_grp["sleep_type"] == "Nap"]
+            day_nights = day_grp[(day_grp["sleep_type"] == "Night") & (day_grp["start_dt"].hour >= 17)]
+            if not day_nights.empty:
+                first_night = day_nights.iloc[0]
+                day_total = int(day_naps["dur"].sum()) if not day_naps.empty else 0
+                last_ww = None
+                if not day_naps.empty:
+                    last_ww = int((first_night["start_dt"] - day_naps.iloc[-1]["end_dt"]).total_seconds() / 60)
+                false_start = first_night["dur"] <= 45
+                longest_stretch = int(day_nights["dur"].max())
+                overnight_insights.append({
+                    "day_total": day_total,
+                    "last_ww": last_ww,
+                    "false_start": false_start,
+                    "longest_stretch": longest_stretch
+                })
 
         total_learned = sum(len(v) for v in slot_samples.values())
         sample_count = total_learned
@@ -173,7 +193,7 @@ def analyze_intelligence(sleep_df, mood_df):
 
             action_stats = stats_df.drop(columns=["_score"]).to_dict("records")
 
-    return slot_targets, calibration_note, best_calm_action, best_boredom_action, action_stats
+    return slot_targets, calibration_note, best_calm_action, best_boredom_action, action_stats, overnight_insights
 
 # --- 3-VS-4 NAP DAY TRAJECTORY & TARGET PREDICTOR ---
 def evaluate_day_trajectory(active_sleep, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now):
@@ -238,6 +258,10 @@ def get_recommendation(active_sleep, active_feed, mins_awake, target_ww, total_d
                 return "🛑 **Cap Nap Soon:** Total day sleep is near ~3h 15m. Wake gently to prevent a split night."
             if 18 <= asleep_mins <= 32:
                 return "👀 **Cycle Transition Zone:** Pause 5 mins if he stirs. If rescuing, cap attempt at 10–15 mins."
+        else:
+            if asleep_mins <= 45:
+                return f"🌙 **Night Sleep Started ({asleep_mins}m):** Watch the 35–45m cycle mark for a false start."
+            return f"💤 **Night Sleep ({asleep_mins}m):** Hold steady. If he wakes to feed, log a Night Feed & keep room dark."
         return f"💤 **Currently Asleep ({asleep_mins}m):** Hold steady ({pace_label})."
 
     hunger_threshold = 105 if last_feed_type == "Top-Off / Snack" else 150
@@ -253,7 +277,12 @@ def get_recommendation(active_sleep, active_feed, mins_awake, target_ww, total_d
                 f"🧯 **Active De-Escalation ({mins_awake}m awake):** Logged *{m_act}*. "
                 f"Top proven reset: **{best_calm}**.{hunger_nudge}"
             )
-        if m_tag == "Crib Dance / Wired":
+        if m_tag in WIRED_TAGS:
+            if now.hour >= 20 or now.hour < 6:
+                return (
+                    f"🌙 **Night Party / Wired ({mins_awake}m awake):** Keep lights off, zero play, boring soothing only. "
+                    f"Check if daytime sleep exceeded 3h 15m."
+                )
             return (
                 f"🤸 **Undertired Pivot (+15m WW → {target_ww}m):** Calvin wasn't ready yet. "
                 f"Keep lights low, do calm floor play for 15m, and retry wind-down at **{target_ww - 10}m**."
@@ -347,9 +376,12 @@ def render_live_war_room():
 
     mins_awake = 0
     last_end_dt = None
+    can_rescue_last_nap = False
     if not active_sleep and last_wake:
         last_end_dt = datetime.fromisoformat(last_wake["end_time"]).astimezone(TZ)
         mins_awake = max(0, int((now - last_end_dt).total_seconds() / 60))
+        if last_wake["sleep_type"] == "Nap" and mins_awake <= 35:
+            can_rescue_last_nap = True
 
     if not hist_mood_df.empty:
         hist_mood_df["ts_dt"] = pd.to_datetime(hist_mood_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
@@ -382,14 +414,14 @@ def render_live_war_room():
         if not curr_ww_moods.empty:
             recent_mood_event = curr_ww_moods.iloc[0]
 
-    slot_targets, cal_note, best_calm_act, best_bored_act, action_leaderboard = analyze_intelligence(
+    slot_targets, cal_note, best_calm_act, best_bored_act, action_leaderboard, overnight_insights = analyze_intelligence(
         hist_sleep_df, hist_mood_df
     )
     target_ww, target_label, target_val, pace_label = evaluate_day_trajectory(
         active_sleep, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now
     )
 
-    if recent_mood_event is not None and recent_mood_event["mood_tag"] == "Crib Dance / Wired":
+    if recent_mood_event is not None and recent_mood_event["mood_tag"] in WIRED_TAGS:
         target_ww += 15
         if not active_sleep and last_end_dt and "Sweet Spot" in target_label:
             target_val = (last_end_dt + timedelta(minutes=target_ww)).strftime("%I:%M %p").lstrip("0")
@@ -426,6 +458,14 @@ def render_live_war_room():
                     "logged_by": parent
                 }).execute()
                 st.rerun()
+            if can_rescue_last_nap:
+                nap_start_str = datetime.fromisoformat(last_wake["start_time"]).astimezone(TZ).strftime("%I:%M %p").lstrip("0")
+                if st.button(f"🔄 Rescue / Reopen {nap_start_str} Nap", use_container_width=True):
+                    db.table("sleep_logs").update({
+                        "end_time": None,
+                        "rescued": True
+                    }).eq("id", last_wake["id"]).execute()
+                    st.rerun()
             if morning_wake_str == "Not logged":
                 if st.button("☀️ Morning Wake-Up Now", use_container_width=True):
                     db.table("sleep_logs").insert({
@@ -437,7 +477,7 @@ def render_live_war_room():
                     }).execute()
                     st.rerun()
         else:
-            rescued = st.checkbox("Nap was rescued / extended")
+            rescued = st.checkbox("Nap was rescued / extended", value=bool(active_sleep.get("rescued", False)))
             if st.button("⏹️ Woke Up Now", use_container_width=True, type="primary"):
                 db.table("sleep_logs").update({
                     "end_time": now.isoformat(),
@@ -512,8 +552,9 @@ def render_live_war_room():
                         sel_m = m_options[selected_m_label]
 
                         new_m_time = st.time_input("Time", value=sel_m["ts_dt"].time(), step=60, key="edit_m_time")
-                        m_idx = MOOD_OPTIONS.index(sel_m["mood_tag"]) if sel_m["mood_tag"] in MOOD_OPTIONS else 0
-                        new_m_tag = st.selectbox("Mood / Event", MOOD_OPTIONS, index=m_idx, key="edit_m_tag")
+                        edit_mood_list = MOOD_OPTIONS if sel_m["mood_tag"] in MOOD_OPTIONS else [sel_m["mood_tag"]] + MOOD_OPTIONS
+                        m_idx = edit_mood_list.index(sel_m["mood_tag"])
+                        new_m_tag = st.selectbox("Mood / Event", edit_mood_list, index=m_idx, key="edit_m_tag")
 
                         act_list = STANDARD_ACTIONS if sel_m["action_taken"] in STANDARD_ACTIONS else [sel_m["action_taken"]] + STANDARD_ACTIONS
                         a_idx = act_list.index(sel_m["action_taken"]) if sel_m["action_taken"] in act_list else 0
@@ -773,8 +814,8 @@ def render_live_war_room():
     else:
         st.caption("No mood events logged yet today.")
 
-    # --- 7-DAY PATTERN & RESCUE INTELLIGENCE ---
-    with st.expander("🧠 7-Day Pattern & Rescue Insights"):
+    # --- 7-DAY PATTERN, RESCUE & OVERNIGHT INTELLIGENCE ---
+    with st.expander("🧠 7-Day Pattern, Rescue & Overnight Insights"):
         if not hist_sleep_df.empty:
             naps_7d = hist_sleep_df[hist_sleep_df["sleep_type"] == "Nap"]
             if not naps_7d.empty:
@@ -791,6 +832,14 @@ def render_live_war_room():
                     i2.metric("Rescued Naps", f"{len(rescued_naps)}", delta="Keep logging to compare")
         else:
             st.caption("Log a few naps to unlock 7-day sleep trends.")
+
+        if overnight_insights:
+            on_df = pd.DataFrame(overnight_insights)
+            fs_rate = int((on_df["false_start"].sum() / len(on_df)) * 100)
+            avg_longest = round(on_df["longest_stretch"].mean() / 60, 1)
+            o1, o2 = st.columns(2)
+            o1.metric("False-Start Rate", f"{fs_rate}%", delta=f"{len(on_df)} nights")
+            o2.metric("Avg Longest Stretch", f"{avg_longest}h")
 
         if action_leaderboard:
             st.markdown("**Intervention Effectiveness Leaderboard (7-Day Conversion):**")
