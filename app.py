@@ -7,6 +7,26 @@ import pytz
 st.set_page_config(page_title="Calvin Sleep War Room", page_icon="🍼", layout="centered")
 TZ = pytz.timezone("America/New_York")
 
+STANDARD_ACTIONS = [
+    "Outside / Fresh Air Reset",
+    "Dark Bathroom + Fan",
+    "New Room / Toy Switch",
+    "Carrier / Motion Rocking",
+    "Dark Room Wind-Down",
+    "Feed / Top-Off",
+    "Teether / Pain Relief",
+    "Aborted Crib (5m Reset)",
+    "No Action Needed"
+]
+
+MOOD_OPTIONS = [
+    "Fussy / Bored",
+    "Cortisol Screech",
+    "Crib Dance / Wired",
+    "Night Party (Awake)",
+    "Happy / Content"
+]
+
 # --- SIMPLE FAMILY PIN GATE ---
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
@@ -74,6 +94,20 @@ if not active_sleep and last_wake:
 if not hist_mood_df.empty:
     hist_mood_df["ts_dt"] = pd.to_datetime(hist_mood_df["timestamp"]).dt.tz_convert(TZ)
 
+# --- HELPER: CALCULATE MINS AWAKE AT ANY HISTORICAL TIMESTAMP ---
+def get_mins_awake_at(target_dt, sleep_df):
+    if sleep_df.empty:
+        return 0
+    # If he was asleep during target_dt, return 0
+    during_sleep = sleep_df[(sleep_df["start_dt"] <= target_dt) & (sleep_df["end_dt"] > target_dt)]
+    if not during_sleep.empty:
+        return 0
+    prior_wakes = sleep_df[sleep_df["end_dt"] <= target_dt]
+    if prior_wakes.empty:
+        return 0
+    latest_wake = prior_wakes["end_dt"].max()
+    return max(0, int((target_dt - latest_wake).total_seconds() / 60))
+
 # --- CHECK ACTIVE MOOD EVENT IN CURRENT WAKE WINDOW ---
 recent_mood_event = None
 if not active_sleep and last_end_dt and not hist_mood_df.empty:
@@ -136,7 +170,6 @@ def analyze_intelligence(sleep_df, mood_df):
                 base_short_ww = max(85, base_standard_ww - 15)
             calibration_note = f"Auto-calibrated from {sample_count} clean 7-day naps ({base_standard_ww}m std / {base_short_ww}m short)"
 
-    # Score which actions lead to fast sleep (<=20m) or solid naps (>=35m)
     if not mood_df.empty:
         valid_m = mood_df[mood_df["action_taken"].fillna("").str.strip() != ""].copy()
         if not valid_m.empty:
@@ -185,7 +218,6 @@ def analyze_intelligence(sleep_df, mood_df):
 std_ww, short_ww, cal_note, best_calm_act, best_bored_act, action_leaderboard = analyze_intelligence(hist_sleep_df, hist_mood_df)
 target_ww = short_ww if (0 < last_nap_mins < 35) else std_ww
 
-# Dynamically stretch wake window by +15m if Calvin just showed "Crib Dance / Wired" (undertired signal)
 if recent_mood_event is not None and recent_mood_event["mood_tag"] == "Crib Dance / Wired":
     target_ww += 15
 
@@ -224,7 +256,6 @@ def get_recommendation(active_sleep, mins_awake, target_ww, total_day_mins, now,
                 return "👀 **Cycle Transition Zone:** Pause 5 mins if he stirs. If rescuing, cap attempt at 10–15 mins."
         return f"💤 **Currently Asleep ({asleep_mins}m):** Hold steady."
 
-    # Immediate live adaptation if a mood event was just logged in the last 25 mins
     if recent_mood is not None:
         m_tag = recent_mood["mood_tag"]
         m_act = recent_mood.get("action_taken", "")
@@ -289,21 +320,7 @@ with col_a:
             st.rerun()
 
 with col_b:
-    mood = st.selectbox(
-        "Mood / Event",
-        ["Fussy / Bored", "Cortisol Screech", "Crib Dance / Wired", "Night Party (Awake)", "Happy / Content"]
-    )
-    STANDARD_ACTIONS = [
-        "Outside / Fresh Air Reset",
-        "Dark Bathroom + Fan",
-        "New Room / Toy Switch",
-        "Carrier / Motion Rocking",
-        "Dark Room Wind-Down",
-        "Feed / Top-Off",
-        "Teether / Pain Relief",
-        "Aborted Crib (5m Reset)",
-        "No Action Needed"
-    ]
+    mood = st.selectbox("Mood / Event", MOOD_OPTIONS)
     action = st.selectbox(
         "Action taken (select or type custom)",
         STANDARD_ACTIONS,
@@ -321,13 +338,14 @@ with col_b:
         st.rerun()
 
 # --- BACKDATE / CUSTOM TIME & UNDO EXPANDER ---
-with st.expander("⏱️ Log Past Sleep / Wake Time or Undo"):
+with st.expander("⏱️ Log Past Event (Sleep / Mood) or Undo"):
     mode = st.radio(
         "What do you need to do?",
         [
             "Woke Up Earlier (Set Wake Time)",
             "Fell Asleep Earlier (Start Active Timer)",
             "Completed Past Nap / Night",
+            "Past Mood / Event (Backdate)",
             "Undo / Delete Last Entry"
         ],
         horizontal=False
@@ -347,6 +365,31 @@ with st.expander("⏱️ Log Past Sleep / Wake Time or Undo"):
                 if latest_m.data:
                     db.table("mood_logs").delete().eq("id", latest_m.data[0]["id"]).execute()
                     st.rerun()
+
+    elif mode == "Past Mood / Event (Backdate)":
+        past_mood_t = st.time_input("Time mood / event happened", value=(now - timedelta(minutes=10)).time(), step=60)
+        past_mood_tag = st.selectbox("Mood / Event", MOOD_OPTIONS, key="past_mood_tag")
+        past_action = st.selectbox(
+            "Action taken (select or type custom)",
+            STANDARD_ACTIONS,
+            index=0,
+            accept_new_options=True,
+            key="past_action"
+        )
+        if st.button("Save Past Mood Event", use_container_width=True):
+            mood_dt = TZ.localize(datetime.combine(now.date(), past_mood_t))
+            if mood_dt > now:
+                mood_dt -= timedelta(days=1)
+            calc_mins_awake = get_mins_awake_at(mood_dt, hist_sleep_df)
+            db.table("mood_logs").insert({
+                "timestamp": mood_dt.isoformat(),
+                "mood_tag": past_mood_tag,
+                "mins_awake": calc_mins_awake,
+                "logged_by": parent,
+                "action_taken": past_action
+            }).execute()
+            st.rerun()
+
     else:
         custom_type = st.radio("Type", ["Nap", "Night"], horizontal=True, key="custom_type")
 
