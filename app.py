@@ -13,6 +13,7 @@ STANDARD_ACTIONS = [
     "New Room / Toy Switch",
     "Carrier / Motion Rocking",
     "Feed / Top-Off",
+    "Diaper Change",
     "Teether / Pain Relief",
     "Aborted Crib (5m Reset)",
     "No Action Needed"
@@ -27,6 +28,12 @@ MOOD_OPTIONS = [
     "Fussy / Bored",
     "Cortisol Screech",
     "Wired / Fighting Sleep"
+]
+
+DIAPER_TYPES = [
+    "Wet",
+    "Dirty",
+    "Wet + Dirty"
 ]
 
 WIRED_TAGS = {"Wired / Fighting Sleep", "Crib Dance / Wired", "Night Party (Awake)"}
@@ -275,8 +282,8 @@ def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_cou
 
     return base_ww, f"Sweet Spot N{next_nap_num}", ideal_nap_dt.strftime("%I:%M %p").lstrip("0"), pace_label
 
-# --- 24-HOUR HUNGER + MOOD-AWARE RECOMMENDATION ENGINE ---
-def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins, now, recent_mood, best_calm, best_bored, pace_label, mins_since_feed, last_feed_type):
+# --- 24-HOUR HUNGER + DIAPER + MOOD-AWARE RECOMMENDATION ENGINE ---
+def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins, now, recent_mood, best_calm, best_bored, pace_label, mins_since_feed, last_feed_type, mins_since_diaper):
     if active_feed:
         f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
         feeding_mins = max(0, int((now - f_start).total_seconds() / 60))
@@ -306,6 +313,7 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
     hunger_threshold = 105 if last_feed_type == "Top-Off / Snack" else (180 if is_overnight_hours else 150)
     is_hungry_due = (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold)
     recently_fed = (mins_since_feed is not None) and (mins_since_feed <= 60)
+    diaper_due = (mins_since_diaper is not None) and (mins_since_diaper >= 120)
 
     # --- OVERNIGHT AWAKE GUIDANCE (7:00 PM – 5:59 AM) ---
     if is_overnight_hours:
@@ -333,7 +341,7 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
         if is_hungry_due:
             return (
                 f"🍼 **Overnight Hunger Window ({mins_since_feed}m since {last_feed_type}):** "
-                f"Tap **🍼 Start Feed Now**, keep lights off, skip diaper change unless needed, and put straight back down as **Night**."
+                f"Tap **🍼 Start Feed Now**, keep lights off, skip diaper change unless dirty, and put straight back down as **Night**."
             )
         return (
             f"🌙 **Overnight Wake ({mins_awake}m awake):** Fed {mins_since_feed or '?'}m ago—try 5–10m of dark rocking/patting "
@@ -374,10 +382,11 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
                     f"🍼 **Likely Hunger Fuss ({mins_since_feed}m since {last_feed_type}):** "
                     f"At {mins_awake}m awake, offer a full feed now so hunger doesn't cut the next nap short."
                 )
+            diaper_nudge = f" Check diaper ({mins_since_diaper}m since last change)." if (mins_since_diaper and mins_since_diaper >= 90) else ""
             fed_note = f"Fed {mins_since_feed}m ago (not hunger). " if recently_fed else ""
             alt_tip = f" (or try **{best_bored}** next)" if m_act != best_bored else ""
             return (
-                f"🔄 **Boredom Reset Active ({mins_awake}m / {target_ww}m WW):** {fed_note}Logged *{m_act}*{alt_tip}. "
+                f"🔄 **Boredom Reset Active ({mins_awake}m / {target_ww}m WW):** {fed_note}Logged *{m_act}*{alt_tip}.{diaper_nudge} "
                 f"Hold off on nap until **{target_ww - 10}m** awake."
             )
 
@@ -385,7 +394,8 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
         if mins_awake < target_ww - 15:
             feed_tip = f" • Feed due ({mins_since_feed}m ago)" if is_hungry_due else ""
             return f"🌙 **{pace_label} ({mins_awake}m / {target_ww}m WW):** Start bedtime routine in **{target_ww - 15 - mins_awake}m**{feed_tip}."
-        return f"🛏️ **Bedtime Routine Window ({mins_awake}m awake):** Start bath/feed/dark wind-down now to hit target bedtime."
+        diaper_tip = f" Change diaper first ({mins_since_diaper}m ago)." if diaper_due else ""
+        return f"🛏️ **Bedtime Routine Window ({mins_awake}m awake):**{diaper_tip} Start bath/feed/dark wind-down now to hit target bedtime."
 
     if is_hungry_due and mins_awake >= target_ww - 25:
         return (
@@ -396,14 +406,16 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
     if mins_awake < 80:
         if is_hungry_due:
             return f"🍼 **Hunger Check ({mins_since_feed}m since {last_feed_type}):** Too early for a nap ({mins_awake}m awake)—offer a feed now."
-        return f"🔄 **Change Scenery ({mins_awake}m / {target_ww}m WW • {pace_label}):** Too early for a nap. Try **{best_bored}**."
+        diaper_tip = f" (Last diaper {mins_since_diaper}m ago—check if heavy)" if diaper_due else ""
+        return f"🔄 **Change Scenery ({mins_awake}m / {target_ww}m WW • {pace_label}):** Too early for a nap. Try **{best_bored}**{diaper_tip}."
 
     if 80 <= mins_awake < target_ww - 10:
         feed_tip = f" (Last fed {mins_since_feed}m ago—top off if needed)" if (mins_since_feed and mins_since_feed >= 105) else ""
         return f"⚡ **Watch Boredom vs. Tired ({mins_awake}m / {target_ww}m WW):** Wind-down starts in **{target_ww - 10 - mins_awake}m**{feed_tip}."
 
     if target_ww - 10 <= mins_awake <= target_ww + 5:
-        return f"🎯 **Sweet Spot Window ({mins_awake}m awake):** Start 10-min dark wind-down now. Abort & reset outside if screeching past 5m."
+        diaper_tip = f" Fresh diaper first ({mins_since_diaper}m since last change), then" if diaper_due else " Start"
+        return f"🎯 **Sweet Spot Window ({mins_awake}m awake):**{diaper_tip} 10-min dark wind-down now. Abort & reset outside if screeching past 5m."
 
     return f"🚨 **Overtired Risk ({mins_awake}m awake):** Past {target_ww}m target. Use **{best_calm}** or carrier/motion to settle."
 
@@ -436,6 +448,9 @@ def render_live_war_room():
 
     hist_feed_res = db.table("feed_logs").select("*").gte("timestamp", seven_days_ago_iso).not_.is_("end_time", "null").order("timestamp", desc=True).execute()
     hist_feed_df = pd.DataFrame(hist_feed_res.data)
+
+    hist_diaper_res = db.table("diaper_logs").select("*").gte("timestamp", seven_days_ago_iso).order("timestamp", desc=True).execute()
+    hist_diaper_df = pd.DataFrame(hist_diaper_res.data)
 
     total_day_mins = 0
     total_night_mins = 0
@@ -496,6 +511,17 @@ def render_live_war_room():
         last_feed_type = latest_feed["feed_type"]
         last_feed_str = f"{mins_since_feed}m ago ({last_feed_type}, {int(round(latest_feed['dur']))}m)"
 
+    mins_since_diaper = None
+    diaper_summary_str = "0 today"
+    if not hist_diaper_df.empty:
+        hist_diaper_df["ts_dt"] = pd.to_datetime(hist_diaper_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
+        latest_diaper = hist_diaper_df.iloc[0]
+        mins_since_diaper = max(0, int((now - latest_diaper["ts_dt"]).total_seconds() / 60))
+        today_diapers = hist_diaper_df[hist_diaper_df["ts_dt"] >= today_start]
+        wet_cnt = sum("Wet" in str(t) for t in today_diapers["diaper_type"])
+        dirty_cnt = sum("Dirty" in str(t) for t in today_diapers["diaper_type"])
+        diaper_summary_str = f"{mins_since_diaper}m ago ({wet_cnt}💧/{dirty_cnt}💩 today)"
+
     recent_mood_event = None
     if not active_sleep and last_end_dt and not hist_mood_df.empty:
         curr_ww_moods = hist_mood_df[
@@ -523,8 +549,8 @@ def render_live_war_room():
 
     st.title("🍼 Calvin Sleep & Mood War Room")
     st.caption(
-        f"☀️ Wake: **{morning_wake_str}** • 🍼 Last fed: **{last_feed_str}** • "
-        f"📈 **{pace_label}** • {now.strftime('%I:%M %p').lstrip('0')}"
+        f"☀️ Wake: **{morning_wake_str}** • 🍼 Fed: **{last_feed_str}** • "
+        f"🧷 Diaper: **{diaper_summary_str}** • 📈 **{pace_label}**"
     )
     parent = st.radio("Logging as:", ["Daniel", "Ashley"], horizontal=True)
 
@@ -543,7 +569,7 @@ def render_live_war_room():
     st.info(get_recommendation(
         active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins,
         now, recent_mood_event, best_calm_act, best_bored_act, pace_label,
-        mins_since_feed, last_feed_type
+        mins_since_feed, last_feed_type, mins_since_diaper
     ))
     st.caption(f"🧠 {cal_note} • Full feed threshold: ≥{learned_full_mins}m")
 
@@ -606,6 +632,30 @@ def render_live_war_room():
                 }).eq("id", active_feed["id"]).execute()
                 st.rerun()
 
+        st.divider()
+        d1, d2, d3 = st.columns(3)
+        if d1.button("💧 Wet", use_container_width=True):
+            db.table("diaper_logs").insert({
+                "timestamp": now.isoformat(),
+                "diaper_type": "Wet",
+                "logged_by": parent
+            }).execute()
+            st.rerun()
+        if d2.button("💩 Dirty", use_container_width=True):
+            db.table("diaper_logs").insert({
+                "timestamp": now.isoformat(),
+                "diaper_type": "Dirty",
+                "logged_by": parent
+            }).execute()
+            st.rerun()
+        if d3.button("💧💩 Both", use_container_width=True):
+            db.table("diaper_logs").insert({
+                "timestamp": now.isoformat(),
+                "diaper_type": "Wet + Dirty",
+                "logged_by": parent
+            }).execute()
+            st.rerun()
+
     with col_b:
         mood = st.selectbox("Mood / Event", MOOD_OPTIONS)
         action = st.selectbox(
@@ -633,6 +683,7 @@ def render_live_war_room():
                 "Fell Asleep Earlier (Start Active Timer)",
                 "Completed Past Nap / Night",
                 "Log Past Feed Window",
+                "Log Past Diaper Change",
                 "Log New Past Mood / Event",
                 "Edit or Delete Existing Entry"
             ],
@@ -640,7 +691,7 @@ def render_live_war_room():
         )
 
         if mode == "Edit or Delete Existing Entry":
-            edit_target = st.radio("Which log?", ["Mood / Event Log", "Sleep Log", "Feed Log"], horizontal=True)
+            edit_target = st.radio("Which log?", ["Mood / Event Log", "Sleep Log", "Feed Log", "Diaper Log"], horizontal=True)
 
             if edit_target == "Mood / Event Log":
                 if not hist_mood_df.empty:
@@ -718,6 +769,37 @@ def render_live_war_room():
                 else:
                     st.caption("No feed entries available.")
 
+            elif edit_target == "Diaper Log":
+                if not hist_diaper_df.empty:
+                    recent_d = hist_diaper_df[hist_diaper_df["ts_dt"] >= cycle_start].copy()
+                    if not recent_d.empty:
+                        d_options = {
+                            f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — {row['diaper_type']} ({row['logged_by']})": row
+                            for _, row in recent_d.iterrows()
+                        }
+                        selected_d_label = st.selectbox("Select diaper entry", list(d_options.keys()))
+                        sel_d = d_options[selected_d_label]
+
+                        new_d_time = st.time_input("Time", value=sel_d["ts_dt"].time(), step=60, key="edit_d_time")
+                        d_idx = DIAPER_TYPES.index(sel_d["diaper_type"]) if sel_d["diaper_type"] in DIAPER_TYPES else 0
+                        new_d_type = st.selectbox("Diaper Type", DIAPER_TYPES, index=d_idx, key="edit_d_type")
+
+                        db1, db2 = st.columns(2)
+                        if db1.button("💾 Update Diaper Entry", use_container_width=True, type="primary"):
+                            upd_d_dt = resolve_mobile_time(new_d_time, now)
+                            db.table("diaper_logs").update({
+                                "timestamp": upd_d_dt.isoformat(),
+                                "diaper_type": new_d_type
+                            }).eq("id", int(sel_d["id"])).execute()
+                            st.rerun()
+                        if db2.button("🗑️ Delete Diaper Entry", use_container_width=True):
+                            db.table("diaper_logs").delete().eq("id", int(sel_d["id"])).execute()
+                            st.rerun()
+                    else:
+                        st.caption("No diaper entries logged in the last 24h to edit.")
+                else:
+                    st.caption("No diaper entries available.")
+
             else:
                 if not hist_sleep_df.empty:
                     recent_s = hist_sleep_df[hist_sleep_df["end_dt"] >= cycle_start].copy()
@@ -753,6 +835,18 @@ def render_live_war_room():
                         st.caption("No completed sleep entries logged in the last 24h to edit.")
                 else:
                     st.caption("No sleep entries available.")
+
+        elif mode == "Log Past Diaper Change":
+            past_d_t = st.time_input("Time of diaper change", value=(now - timedelta(minutes=10)).time(), step=60)
+            past_d_kind = st.selectbox("Diaper Type", DIAPER_TYPES, key="past_d_kind")
+            if st.button("Save Past Diaper Change", use_container_width=True):
+                d_dt = resolve_mobile_time(past_d_t, now)
+                db.table("diaper_logs").insert({
+                    "timestamp": d_dt.isoformat(),
+                    "diaper_type": past_d_kind,
+                    "logged_by": parent
+                }).execute()
+                st.rerun()
 
         elif mode == "Log Past Feed Window":
             fc_start, fc_end = st.columns(2)
@@ -855,7 +949,7 @@ def render_live_war_room():
                     st.rerun()
 
     # --- 24-HOUR TIMELINE (LAST NIGHT + TODAY) ---
-    st.subheader("Last 24h Sleep, Feed & Mood Log")
+    st.subheader("Last 24h Sleep, Feed, Diaper & Mood Log")
 
     if not hist_sleep_df.empty:
         cycle_sleep_view = hist_sleep_df[hist_sleep_df["end_dt"] >= cycle_start].sort_values("start_dt", ascending=False).copy()
@@ -883,6 +977,16 @@ def render_live_war_room():
             cycle_feed_view["Mins"] = cycle_feed_view["dur"].round().astype(int)
             st.dataframe(
                 cycle_feed_view[["Window", "Mins", "feed_type", "logged_by"]],
+                use_container_width=True,
+                hide_index=True
+            )
+
+    if not hist_diaper_df.empty:
+        cycle_diaper_view = hist_diaper_df[hist_diaper_df["ts_dt"] >= cycle_start].copy()
+        if not cycle_diaper_view.empty:
+            cycle_diaper_view["Time"] = cycle_diaper_view["ts_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+            st.dataframe(
+                cycle_diaper_view[["Time", "diaper_type", "logged_by"]],
                 use_container_width=True,
                 hide_index=True
             )
