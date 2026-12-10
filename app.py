@@ -118,7 +118,7 @@ def analyze_intelligence(sleep_df, mood_df):
 
             # Overnight correlation: check if night sleep had false start (<=45m first stretch)
             day_naps = day_grp[day_grp["sleep_type"] == "Nap"]
-            day_nights = day_grp[(day_grp["sleep_type"] == "Night") & (day_grp["start_dt"].hour >= 17)]
+            day_nights = day_grp[(day_grp["sleep_type"] == "Night") & (day_grp["start_dt"].dt.hour >= 17)]
             if not day_nights.empty:
                 first_night = day_nights.iloc[0]
                 day_total = int(day_naps["dur"].sum()) if not day_naps.empty else 0
