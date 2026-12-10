@@ -27,6 +27,12 @@ MOOD_OPTIONS = [
     "Happy / Content"
 ]
 
+FEED_TYPES = [
+    "Full Feed",
+    "Top-Off / Snack",
+    "Night Feed"
+]
+
 # --- SIMPLE FAMILY PIN GATE ---
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
@@ -64,7 +70,6 @@ def get_mins_awake_at(target_dt, sleep_df):
 
 # --- PROGRESSIVE 5-MONTH INTELLIGENCE ENGINE ---
 def analyze_intelligence(sleep_df, mood_df, today_start):
-    # Progressive defaults for ~5-month-old (Nap 1 -> Nap 2 -> Nap 3+ -> Bedtime)
     slot_targets = {1: 110, 2: 125, 3: 135, "bed": 155}
     sample_count = 0
     calibration_note = "5-mo progressive baseline (110m → 125m → 135m → 155m bed)"
@@ -174,7 +179,6 @@ def evaluate_day_trajectory(active_sleep, last_end_dt, naps_today_count, last_na
     bucket = 1 if next_nap_num == 1 else (2 if next_nap_num == 2 else 3)
     base_ww = slot_targets[bucket]
 
-    # Compress by 15m if previous nap was a short catnap (<35m)
     if 0 < last_nap_mins < 35 and naps_today_count > 0:
         base_ww = max(85, base_ww - 15)
 
@@ -193,13 +197,11 @@ def evaluate_day_trajectory(active_sleep, last_end_dt, naps_today_count, last_na
     ideal_nap_dt = last_end_dt + timedelta(minutes=base_ww)
     rem_budget = max(0, 195 - total_day_mins)
 
-    # Decide if today is a 3-nap day or needs a 4th catnap bridge
     if ideal_nap_dt >= cutoff_dt or now >= cutoff_dt or rem_budget < 25:
         bed_ww = slot_targets["bed"]
         if 0 < last_nap_mins < 35:
             bed_ww = max(120, bed_ww - 20)
         proj_bed = last_end_dt + timedelta(minutes=bed_ww)
-        # Clamp bedtime to realistic 6:45 PM – 8:00 PM window
         earliest_bed = now.replace(hour=18, minute=45, second=0, microsecond=0)
         latest_bed = now.replace(hour=20, minute=0, second=0, microsecond=0)
         proj_bed = max(earliest_bed, min(latest_bed, proj_bed))
@@ -215,8 +217,8 @@ def evaluate_day_trajectory(active_sleep, last_end_dt, naps_today_count, last_na
 
     return base_ww, f"Sweet Spot N{next_nap_num}", ideal_nap_dt.strftime("%I:%M %p").lstrip("0"), pace_label
 
-# --- MOOD-AWARE RECOMMENDATION ENGINE ---
-def get_recommendation(active_sleep, mins_awake, target_ww, total_day_mins, naps_today_count, now, recent_mood, best_calm, best_bored, pace_label):
+# --- HUNGER + MOOD-AWARE RECOMMENDATION ENGINE ---
+def get_recommendation(active_sleep, mins_awake, target_ww, total_day_mins, now, recent_mood, best_calm, best_bored, pace_label, mins_since_feed, last_feed_type):
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         asleep_mins = max(0, int((now - start_dt).total_seconds() / 60))
@@ -229,13 +231,19 @@ def get_recommendation(active_sleep, mins_awake, target_ww, total_day_mins, naps
                 return "👀 **Cycle Transition Zone:** Pause 5 mins if he stirs. If rescuing, cap attempt at 10–15 mins."
         return f"💤 **Currently Asleep ({asleep_mins}m):** Hold steady ({pace_label})."
 
+    # Evaluate hunger status
+    hunger_threshold = 110 if last_feed_type == "Top-Off / Snack" else 150
+    is_hungry_due = (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold)
+    recently_fed = (mins_since_feed is not None) and (mins_since_feed <= 60)
+
     if recent_mood is not None:
         m_tag = recent_mood["mood_tag"]
         m_act = recent_mood.get("action_taken", "")
         if m_tag == "Cortisol Screech":
+            hunger_nudge = f" Also due to eat ({mins_since_feed}m since {last_feed_type})—offer milk once calm." if is_hungry_due else ""
             return (
                 f"🧯 **Active De-Escalation ({mins_awake}m awake):** Logged *{m_act}*. "
-                f"Top proven reset: **{best_calm}**. Once calm, go straight into dark wind-down."
+                f"Top proven reset: **{best_calm}**.{hunger_nudge}"
             )
         if m_tag == "Crib Dance / Wired":
             return (
@@ -243,22 +251,41 @@ def get_recommendation(active_sleep, mins_awake, target_ww, total_day_mins, naps
                 f"Keep lights low, do calm floor play for 15m, and retry wind-down at **{target_ww - 10}m**."
             )
         if m_tag == "Fussy / Bored" and mins_awake < target_ww - 15:
+            if is_hungry_due:
+                return (
+                    f"🍼 **Likely Hunger Fuss ({mins_since_feed}m since {last_feed_type}):** "
+                    f"At {mins_awake}m awake, offer a full feed now so hunger doesn't cut the next nap short."
+                )
+            fed_note = f"Fed {mins_since_feed}m ago (not hunger). " if recently_fed else ""
             return (
-                f"🔄 **Boredom Reset Active ({mins_awake}m / {target_ww}m WW):** Logged *{m_act}* "
+                f"🔄 **Boredom Reset Active ({mins_awake}m / {target_ww}m WW):** {fed_note}Logged *{m_act}* "
                 f"(Top reset: **{best_bored}**). Hold off on nap until **{target_ww - 10}m** awake."
             )
 
     if "Final Stretch" in pace_label:
         if mins_awake < target_ww - 15:
-            return f"🌙 **{pace_label} ({mins_awake}m / {target_ww}m WW):** Keep evening calm; start bedtime routine in **{target_ww - 15 - mins_awake}m**."
+            feed_tip = f" • Feed due ({mins_since_feed}m ago)" if is_hungry_due else ""
+            return f"🌙 **{pace_label} ({mins_awake}m / {target_ww}m WW):** Start bedtime routine in **{target_ww - 15 - mins_awake}m**{feed_tip}."
         return f"🛏️ **Bedtime Routine Window ({mins_awake}m awake):** Start bath/feed/dark wind-down now to hit target bedtime."
 
+    if is_hungry_due and mins_awake >= target_ww - 25:
+        return (
+            f"🍼 **Feed Before Wind-Down ({mins_since_feed}m since {last_feed_type}):** "
+            f"Offer a full feed now ({mins_awake}m / {target_ww}m WW) before dark wind-down so hunger doesn't trigger a 30m wake-up."
+        )
+
     if mins_awake < 80:
+        if is_hungry_due:
+            return f"🍼 **Hunger Check ({mins_since_feed}m since {last_feed_type}):** Too early for a nap ({mins_awake}m awake)—offer a feed now."
         return f"🔄 **Change Scenery ({mins_awake}m / {target_ww}m WW • {pace_label}):** Too early for a nap. Try **{best_bored}**."
+
     if 80 <= mins_awake < target_ww - 10:
-        return f"⚡ **Watch Boredom vs. Tired ({mins_awake}m / {target_ww}m WW):** Lower stimulation; wind-down starts in **{target_ww - 10 - mins_awake}m**."
+        feed_tip = f" (Last fed {mins_since_feed}m ago—top off if needed)" if (mins_since_feed and mins_since_feed >= 120) else ""
+        return f"⚡ **Watch Boredom vs. Tired ({mins_awake}m / {target_ww}m WW):** Wind-down starts in **{target_ww - 10 - mins_awake}m**{feed_tip}."
+
     if target_ww - 10 <= mins_awake <= target_ww + 5:
         return f"🎯 **Sweet Spot Window ({mins_awake}m awake):** Start 10-min dark wind-down now. Abort & reset outside if screeching past 5m."
+
     return f"🚨 **Overtired Risk ({mins_awake}m awake):** Past {target_ww}m target. Use **{best_calm}** or carrier/motion to settle."
 
 # --- LIVE AUTO-REFRESHING DASHBOARD FRAGMENT (60s TICK) ---
@@ -283,6 +310,9 @@ def render_live_war_room():
 
     hist_mood_res = db.table("mood_logs").select("*").gte("timestamp", seven_days_ago_iso).order("timestamp", desc=True).execute()
     hist_mood_df = pd.DataFrame(hist_mood_res.data)
+
+    hist_feed_res = db.table("feed_logs").select("*").gte("timestamp", seven_days_ago_iso).order("timestamp", desc=True).execute()
+    hist_feed_df = pd.DataFrame(hist_feed_res.data)
 
     total_day_mins = 0
     last_nap_mins = 0
@@ -313,6 +343,16 @@ def render_live_war_room():
     if not hist_mood_df.empty:
         hist_mood_df["ts_dt"] = pd.to_datetime(hist_mood_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
 
+    mins_since_feed = None
+    last_feed_type = None
+    last_feed_str = "Not logged"
+    if not hist_feed_df.empty:
+        hist_feed_df["ts_dt"] = pd.to_datetime(hist_feed_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
+        latest_feed = hist_feed_df.iloc[0]
+        mins_since_feed = max(0, int((now - latest_feed["ts_dt"]).total_seconds() / 60))
+        last_feed_type = latest_feed["feed_type"]
+        last_feed_str = f"{mins_since_feed}m ago ({latest_feed['ts_dt'].strftime('%I:%M %p').lstrip('0')})"
+
     recent_mood_event = None
     if not active_sleep and last_end_dt and not hist_mood_df.empty:
         curr_ww_moods = hist_mood_df[
@@ -335,7 +375,10 @@ def render_live_war_room():
             target_val = (last_end_dt + timedelta(minutes=target_ww)).strftime("%I:%M %p").lstrip("0")
 
     st.title("🍼 Calvin Sleep & Mood War Room")
-    st.caption(f"☀️ First wake: **{morning_wake_str}** • Trajectory: **{pace_label}** • Updated {now.strftime('%I:%M %p').lstrip('0')}")
+    st.caption(
+        f"☀️ Wake: **{morning_wake_str}** • 🍼 Last fed: **{last_feed_str}** • "
+        f"📈 **{pace_label}** • {now.strftime('%I:%M %p').lstrip('0')}"
+    )
     parent = st.radio("Logging as:", ["Daniel", "Ashley"], horizontal=True)
 
     c1, c2, c3 = st.columns(3)
@@ -344,8 +387,9 @@ def render_live_war_room():
     c3.metric(target_label, target_val)
 
     st.info(get_recommendation(
-        active_sleep, mins_awake, target_ww, total_day_mins, naps_today_count,
-        now, recent_mood_event, best_calm_act, best_bored_act, pace_label
+        active_sleep, mins_awake, target_ww, total_day_mins,
+        now, recent_mood_event, best_calm_act, best_bored_act, pace_label,
+        mins_since_feed, last_feed_type
     ))
     st.caption(f"🧠 {cal_note}")
 
@@ -361,7 +405,6 @@ def render_live_war_room():
                     "logged_by": parent
                 }).execute()
                 st.rerun()
-            # 1-Tap Morning Wake Anchor if no wake logged yet today
             if morning_wake_str == "Not logged":
                 if st.button("☀️ Morning Wake-Up Now", use_container_width=True):
                     db.table("sleep_logs").insert({
@@ -380,6 +423,16 @@ def render_live_war_room():
                     "rescued": rescued
                 }).eq("id", active_sleep["id"]).execute()
                 st.rerun()
+
+        st.divider()
+        feed_kind = st.selectbox("Feed Type", FEED_TYPES, label_visibility="collapsed")
+        if st.button("🍼 Log Feed Now", use_container_width=True):
+            db.table("feed_logs").insert({
+                "timestamp": now.isoformat(),
+                "feed_type": feed_kind,
+                "logged_by": parent
+            }).execute()
+            st.rerun()
 
     with col_b:
         mood = st.selectbox("Mood / Event", MOOD_OPTIONS)
@@ -407,6 +460,7 @@ def render_live_war_room():
                 "Woke Up Earlier (Set Wake Time)",
                 "Fell Asleep Earlier (Start Active Timer)",
                 "Completed Past Nap / Night",
+                "Log Past Feed",
                 "Log New Past Mood / Event",
                 "Edit or Delete Existing Entry"
             ],
@@ -414,7 +468,7 @@ def render_live_war_room():
         )
 
         if mode == "Edit or Delete Existing Entry":
-            edit_target = st.radio("Which log?", ["Mood / Event Log", "Sleep Log"], horizontal=True)
+            edit_target = st.radio("Which log?", ["Mood / Event Log", "Sleep Log", "Feed Log"], horizontal=True)
 
             if edit_target == "Mood / Event Log":
                 if not hist_mood_df.empty:
@@ -456,6 +510,39 @@ def render_live_war_room():
                 else:
                     st.caption("No mood entries available.")
 
+            elif edit_target == "Feed Log":
+                if not hist_feed_df.empty:
+                    today_f = hist_feed_df[hist_feed_df["ts_dt"] >= today_start].copy()
+                    if not today_f.empty:
+                        f_options = {
+                            f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — {row['feed_type']} ({row['logged_by']})": row
+                            for _, row in today_f.iterrows()
+                        }
+                        selected_f_label = st.selectbox("Select feed entry", list(f_options.keys()))
+                        sel_f = f_options[selected_f_label]
+
+                        new_f_time = st.time_input("Time", value=sel_f["ts_dt"].time(), step=60, key="edit_f_time")
+                        f_idx = FEED_TYPES.index(sel_f["feed_type"]) if sel_f["feed_type"] in FEED_TYPES else 0
+                        new_f_type = st.selectbox("Feed Type", FEED_TYPES, index=f_idx, key="edit_f_type")
+
+                        fb1, fb2 = st.columns(2)
+                        if fb1.button("💾 Update Feed Entry", use_container_width=True, type="primary"):
+                            upd_f_dt = TZ.localize(datetime.combine(now.date(), new_f_time))
+                            if upd_f_dt > now:
+                                upd_f_dt -= timedelta(days=1)
+                            db.table("feed_logs").update({
+                                "timestamp": upd_f_dt.isoformat(),
+                                "feed_type": new_f_type
+                            }).eq("id", int(sel_f["id"])).execute()
+                            st.rerun()
+                        if fb2.button("🗑️ Delete Feed Entry", use_container_width=True):
+                            db.table("feed_logs").delete().eq("id", int(sel_f["id"])).execute()
+                            st.rerun()
+                    else:
+                        st.caption("No feed entries logged today to edit.")
+                else:
+                    st.caption("No feed entries available.")
+
             else:
                 if not hist_sleep_df.empty:
                     today_s = hist_sleep_df[hist_sleep_df["start_dt"] >= today_start].copy()
@@ -493,6 +580,20 @@ def render_live_war_room():
                         st.caption("No completed sleep entries logged today to edit.")
                 else:
                     st.caption("No sleep entries available.")
+
+        elif mode == "Log Past Feed":
+            past_feed_t = st.time_input("Time feed started", value=(now - timedelta(minutes=15)).time(), step=60)
+            past_feed_kind = st.selectbox("Feed Type", FEED_TYPES, key="past_feed_kind")
+            if st.button("Save Past Feed", use_container_width=True):
+                feed_dt = TZ.localize(datetime.combine(now.date(), past_feed_t))
+                if feed_dt > now:
+                    feed_dt -= timedelta(days=1)
+                db.table("feed_logs").insert({
+                    "timestamp": feed_dt.isoformat(),
+                    "feed_type": past_feed_kind,
+                    "logged_by": parent
+                }).execute()
+                st.rerun()
 
         elif mode == "Log New Past Mood / Event":
             past_mood_t = st.time_input("Time mood / event happened", value=(now - timedelta(minutes=10)).time(), step=60)
@@ -585,7 +686,7 @@ def render_live_war_room():
                     st.rerun()
 
     # --- TODAY'S TIMELINE ---
-    st.subheader("Today's Sleep & Mood Log")
+    st.subheader("Today's Sleep, Feed & Mood Log")
 
     if not hist_sleep_df.empty:
         today_sleep_view = hist_sleep_df[hist_sleep_df["start_dt"] >= today_start].copy()
@@ -598,6 +699,16 @@ def render_live_war_room():
             today_sleep_view["Mins"] = today_sleep_view["dur"].astype(int)
             st.dataframe(
                 today_sleep_view[["Window", "sleep_type", "Mins", "rescued", "logged_by"]],
+                use_container_width=True,
+                hide_index=True
+            )
+
+    if not hist_feed_df.empty:
+        today_feed_view = hist_feed_df[hist_feed_df["ts_dt"] >= today_start].copy()
+        if not today_feed_view.empty:
+            today_feed_view["Time"] = today_feed_view["ts_dt"].dt.strftime("%I:%M %p").str.lstrip("0")
+            st.dataframe(
+                today_feed_view[["Time", "feed_type", "logged_by"]],
                 use_container_width=True,
                 hide_index=True
             )
