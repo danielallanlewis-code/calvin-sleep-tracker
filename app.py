@@ -98,8 +98,8 @@ def get_mins_awake_at(target_dt, sleep_df):
     latest_wake = prior_wakes["end_dt"].max()
     return max(0, int((target_dt - latest_wake).total_seconds() / 60))
 
-# --- PROGRESSIVE 5-MONTH + 24-HOUR OVERNIGHT CORRELATION ENGINE ---
-def analyze_intelligence(sleep_df, mood_df):
+# --- PROGRESSIVE 5-MONTH + CROSS-STREAM CORRELATION ENGINE ---
+def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
     slot_targets = {1: 110, 2: 125, 3: 135, "bed": 155}
     sample_count = 0
     calibration_note = "5-mo progressive baseline (110m → 125m → 135m → 155m bed)"
@@ -107,6 +107,7 @@ def analyze_intelligence(sleep_df, mood_df):
     best_boredom_action = "Outside / Fresh Air Reset"
     action_stats = []
     overnight_insights = []
+    cross_correlations = {}
 
     overtired_times = []
     if not mood_df.empty:
@@ -177,6 +178,47 @@ def analyze_intelligence(sleep_df, mood_df):
                 f"N1 {slot_targets[1]}m → N2 {slot_targets[2]}m → N3+ {slot_targets[3]}m → Bed {slot_targets['bed']}m"
             )
 
+        # --- CROSS-STREAM CORRELATION: FEED & DIAPER TIMING VS. UNRESCUED NAP LENGTH ---
+        unrescued_naps = df[(df["sleep_type"] == "Nap") & (df["rescued"] == False)].copy()
+        if not unrescued_naps.empty:
+            if not feed_df.empty:
+                recent_fed_durs = []
+                older_fed_durs = []
+                for _, n_row in unrescued_naps.iterrows():
+                    prior_feeds = feed_df[feed_df["end_dt"] <= n_row["start_dt"]]
+                    if not prior_feeds.empty:
+                        gap_mins = (n_row["start_dt"] - prior_feeds["end_dt"].max()).total_seconds() / 60
+                        if gap_mins <= 45:
+                            recent_fed_durs.append(n_row["dur"])
+                        elif gap_mins <= 240:
+                            older_fed_durs.append(n_row["dur"])
+                if recent_fed_durs and older_fed_durs:
+                    cross_correlations["feed_nap"] = (
+                        int(pd.Series(recent_fed_durs).mean()),
+                        len(recent_fed_durs),
+                        int(pd.Series(older_fed_durs).mean()),
+                        len(older_fed_durs)
+                    )
+
+            if not diaper_df.empty:
+                fresh_diaper_durs = []
+                older_diaper_durs = []
+                for _, n_row in unrescued_naps.iterrows():
+                    prior_diapers = diaper_df[diaper_df["ts_dt"] <= n_row["start_dt"]]
+                    if not prior_diapers.empty:
+                        d_gap = (n_row["start_dt"] - prior_diapers["ts_dt"].max()).total_seconds() / 60
+                        if d_gap <= 90:
+                            fresh_diaper_durs.append(n_row["dur"])
+                        elif d_gap <= 300:
+                            older_diaper_durs.append(n_row["dur"])
+                if fresh_diaper_durs and older_diaper_durs:
+                    cross_correlations["diaper_nap"] = (
+                        int(pd.Series(fresh_diaper_durs).mean()),
+                        len(fresh_diaper_durs),
+                        int(pd.Series(older_diaper_durs).mean()),
+                        len(older_diaper_durs)
+                    )
+
     if not mood_df.empty:
         valid_m = mood_df[mood_df["action_taken"].fillna("").str.strip() != ""].copy()
         if not valid_m.empty:
@@ -221,7 +263,7 @@ def analyze_intelligence(sleep_df, mood_df):
 
             action_stats = stats_df.drop(columns=["_score"]).to_dict("records")
 
-    return slot_targets, calibration_note, best_calm_action, best_boredom_action, action_stats, overnight_insights
+    return slot_targets, calibration_note, best_calm_action, best_boredom_action, action_stats, overnight_insights, cross_correlations
 
 # --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR ---
 def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now):
@@ -495,6 +537,8 @@ def render_live_war_room():
     last_feed_type = None
     last_feed_str = "Not logged"
     learned_full_mins = 10
+    cycle_feed_count = 0
+    cycle_feed_mins = 0
 
     if not hist_feed_df.empty:
         hist_feed_df["start_dt"] = pd.to_datetime(hist_feed_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
@@ -511,8 +555,14 @@ def render_live_war_room():
         last_feed_type = latest_feed["feed_type"]
         last_feed_str = f"{mins_since_feed}m ago ({last_feed_type}, {int(round(latest_feed['dur']))}m)"
 
+        cycle_feeds = hist_feed_df[hist_feed_df["end_dt"] >= cycle_start]
+        cycle_feed_count = len(cycle_feeds)
+        cycle_feed_mins = int(round(cycle_feeds["dur"].sum())) if not cycle_feeds.empty else 0
+
     mins_since_diaper = None
     diaper_summary_str = "0 today"
+    cycle_wet_cnt = 0
+    cycle_dirty_cnt = 0
     if not hist_diaper_df.empty:
         hist_diaper_df["ts_dt"] = pd.to_datetime(hist_diaper_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
         latest_diaper = hist_diaper_df.iloc[0]
@@ -521,6 +571,10 @@ def render_live_war_room():
         wet_cnt = sum("Wet" in str(t) for t in today_diapers["diaper_type"])
         dirty_cnt = sum("Dirty" in str(t) for t in today_diapers["diaper_type"])
         diaper_summary_str = f"{mins_since_diaper}m ago ({wet_cnt}💧/{dirty_cnt}💩 today)"
+
+        cycle_diapers = hist_diaper_df[hist_diaper_df["ts_dt"] >= cycle_start]
+        cycle_wet_cnt = sum("Wet" in str(t) for t in cycle_diapers["diaper_type"])
+        cycle_dirty_cnt = sum("Dirty" in str(t) for t in cycle_diapers["diaper_type"])
 
     recent_mood_event = None
     if not active_sleep and last_end_dt and not hist_mood_df.empty:
@@ -531,8 +585,8 @@ def render_live_war_room():
         if not curr_ww_moods.empty:
             recent_mood_event = curr_ww_moods.iloc[0]
 
-    slot_targets, cal_note, best_calm_act, best_bored_act, action_leaderboard, overnight_insights = analyze_intelligence(
-        hist_sleep_df, hist_mood_df
+    slot_targets, cal_note, best_calm_act, best_bored_act, action_leaderboard, overnight_insights, cross_correlations = analyze_intelligence(
+        hist_sleep_df, hist_mood_df, hist_feed_df, hist_diaper_df
     )
     target_ww, target_label, target_val, pace_label = evaluate_day_trajectory(
         active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now
@@ -1005,8 +1059,17 @@ def render_live_war_room():
     else:
         st.caption("No mood events logged in the last 24h.")
 
-    # --- 7-DAY PATTERN, RESCUE & OVERNIGHT INTELLIGENCE ---
+    # --- 7-DAY PATTERN, RESCUE & CROSS-STREAM INTELLIGENCE ---
     with st.expander("🧠 7-Day Pattern, Rescue & Overnight Insights"):
+        # 24-Hour Cycle Rollup
+        total_24h_hrs = round((total_day_mins + total_night_mins) / 60, 1)
+        r1, r2, r3 = st.columns(3)
+        r1.metric("24h Total Sleep", f"{total_24h_hrs}h", delta=f"{total_day_mins}m day")
+        r2.metric("24h Feeds", f"{cycle_feed_count}", delta=f"{cycle_feed_mins}m total")
+        r3.metric("24h Output", f"{cycle_wet_cnt}💧 / {cycle_dirty_cnt}💩")
+
+        st.divider()
+
         if not hist_sleep_df.empty:
             naps_7d = hist_sleep_df[hist_sleep_df["sleep_type"] == "Nap"]
             if not naps_7d.empty:
@@ -1031,6 +1094,22 @@ def render_live_war_room():
             o1, o2 = st.columns(2)
             o1.metric("False-Start Rate", f"{fs_rate}%", delta=f"{len(on_df)} nights")
             o2.metric("Avg Longest Stretch", f"{avg_longest}h")
+
+        # Cross-Stream Correlations (Feed & Diaper Impact on Unrescued Naps)
+        if cross_correlations:
+            st.markdown("**Cross-Stream Nap Drivers (7-Day Unrescued Naps):**")
+            if "feed_nap" in cross_correlations:
+                rf_avg, rf_n, of_avg, of_n = cross_correlations["feed_nap"]
+                st.caption(
+                    f"🍼 **Fed ≤45m before nap:** avg **{rf_avg}m** ({rf_n} naps) vs. "
+                    f"**>45m after feed:** avg **{of_avg}m** ({of_n} naps)"
+                )
+            if "diaper_nap" in cross_correlations:
+                fd_avg, fd_n, od_avg, od_n = cross_correlations["diaper_nap"]
+                st.caption(
+                    f"🧷 **Fresh diaper (≤90m before nap):** avg **{fd_avg}m** ({fd_n} naps) vs. "
+                    f"**older diaper:** avg **{od_avg}m** ({od_n} naps)"
+                )
 
         if action_leaderboard:
             st.markdown("**Intervention Effectiveness Leaderboard (7-Day Conversion):**")
