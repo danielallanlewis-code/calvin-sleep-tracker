@@ -37,6 +37,7 @@ DIAPER_TYPES = [
 ]
 
 WIRED_TAGS = {"Wired / Fighting Sleep", "Crib Dance / Wired", "Night Party (Awake)"}
+BOREDOM_ACTIONS = {"New Room / Toy Switch", "Outside / Fresh Air Reset", "Carrier / Motion Rocking"}
 
 def normalize_action(act_str):
     if not act_str:
@@ -108,7 +109,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
     slot_targets = {1: 115, 2: 130, 3: 140, "bed": 155}
     sample_count = 0
     best_calm_action = "Dark Room / Fan Wind-Down"
-    best_boredom_action = "Outside / Fresh Air Reset"
+    best_boredom_action = "New Room / Toy Switch"
     action_stats = []
     overnight_insights = []
     cross_correlations = {}
@@ -155,12 +156,14 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
 
     overtired_times = []
     meltdown_awakes = []
+    screech_times = []
     if not mood_df.empty:
         overtired_df = mood_df[mood_df["mood_tag"].isin({"Cortisol Screech"} | WIRED_TAGS)]
         overtired_times = overtired_df["ts_dt"].tolist()
         screech_df = mood_df[(mood_df["mood_tag"] == "Cortisol Screech") & (mood_df["mins_awake"] >= 75)]
         if not screech_df.empty:
             meltdown_awakes = screech_df["mins_awake"].tolist()
+        screech_times = mood_df[mood_df["mood_tag"] == "Cortisol Screech"]["ts_dt"].tolist()
 
     updated_sleep = False
     if not sleep_df.empty and len(sleep_df) >= 2:
@@ -277,8 +280,17 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
                 uses = len(grp)
                 fast_sleeps = 0
                 solid_naps = 0
-                if not sleep_df.empty:
-                    for _, m_row in grp.iterrows():
+                calm_holds = 0
+                for _, m_row in grp.iterrows():
+                    # Check if this action prevented a Cortisol Screech in the next 30m
+                    had_followup_screech = any(
+                        m_row["ts_dt"] < s_ts <= m_row["ts_dt"] + timedelta(minutes=30)
+                        for s_ts in screech_times
+                    )
+                    if not had_followup_screech:
+                        calm_holds += 1
+
+                    if not sleep_df.empty:
                         next_sleeps = sleep_df[
                             (sleep_df["start_dt"] >= m_row["ts_dt"])
                             & (sleep_df["start_dt"] <= m_row["ts_dt"] + timedelta(minutes=45))
@@ -293,25 +305,29 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
                 action_stats.append({
                     "Action": act,
                     "Uses": uses,
+                    "Calm Hold": f"{int((calm_holds / uses) * 100)}%" if uses else "0%",
                     "Asleep ≤20m": f"{int((fast_sleeps / uses) * 100)}%" if uses else "0%",
                     "Nap ≥35m": f"{int((solid_naps / uses) * 100)}%" if uses else "0%",
-                    "_score": (fast_sleeps * 2 + solid_naps) / uses
+                    "_sleep_score": (fast_sleeps * 2 + solid_naps) / uses,
+                    "_calm_score": calm_holds / uses
                 })
 
-            stats_df = pd.DataFrame(action_stats).sort_values(by=["_score", "Uses"], ascending=False)
+            stats_df = pd.DataFrame(action_stats).sort_values(by=["_sleep_score", "Uses"], ascending=False)
             calm_candidates = valid_m[valid_m["mood_tag"] == "Cortisol Screech"]["norm_action"].tolist()
             if calm_candidates:
                 best_calm_row = stats_df[stats_df["Action"].isin(calm_candidates)]
                 if not best_calm_row.empty:
                     best_calm_action = best_calm_row.iloc[0]["Action"]
 
+            # Rank boredom resets by how well they prevent a Cortisol Screech (Calm Hold)
+            bored_df = pd.DataFrame(action_stats).sort_values(by=["_calm_score", "Uses"], ascending=False)
             bored_candidates = valid_m[valid_m["mood_tag"] == "Fussy / Bored"]["norm_action"].tolist()
             if bored_candidates:
-                best_bored_row = stats_df[stats_df["Action"].isin(bored_candidates)]
+                best_bored_row = bored_df[bored_df["Action"].isin(bored_candidates)]
                 if not best_bored_row.empty:
                     best_boredom_action = best_bored_row.iloc[0]["Action"]
 
-            action_stats = stats_df.drop(columns=["_score"]).to_dict("records")
+            action_stats = stats_df.drop(columns=["_sleep_score", "_calm_score"]).to_dict("records")
 
     prefix = f"Calibrated ({sample_count} clean WWs)" if updated_sleep else "5-mo baseline"
     feed_tag = f"Feed ~{learned_day_feed_gap}m" if feed_gap_learned else f"Feed {learned_day_feed_gap}m"
@@ -390,7 +406,7 @@ def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_cou
 
     return base_ww, f"Sweet Spot N{next_nap_num}", ideal_nap_dt.strftime("%I:%M %p").lstrip("0"), pace_label
 
-# --- ALL-IN-ONE AUTOPILOT COMMAND ENGINE (SLEEP + FEED + DIAPER IN BANNER) ---
+# --- ALL-IN-ONE AUTOPILOT COMMAND ENGINE ---
 def get_recommendation(
     active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins,
     naps_today_count, last_nap_mins, day_awake_mins, now, recent_mood, best_calm,
@@ -475,7 +491,7 @@ def get_recommendation(
             f"Feed not due until **{next_feed_str}** ({mins_until_feed}m left). Rock/pat in pitch darkness back to sleep."
         )
 
-    # --- DAYTIME STATUS FOOTER (LIVE NEXT FEED & DIAPER CLOCK IN EVERY BANNER) ---
+    # --- DAYTIME STATUS FOOTER ---
     status_parts = []
     if next_feed_str not in ("Log feed", "Feeding"):
         if mins_until_feed is not None and mins_until_feed > 0:
@@ -513,9 +529,14 @@ def get_recommendation(
             if is_hungry_due:
                 return f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Hunger is driving this fuss. Offer a full feed before continuing the wake window.{status_tail}"
             if mins_since_diaper and mins_since_diaper >= diaper_fuss_threshold:
-                return f"🧷 **CHANGE DIAPER & RESET ({mins_awake}m / {target_ww}m WW):** Change his diaper ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle), then move to **{best_bored}** until **{target_ww - 10}m** awake.{status_tail}"
-            next_move = best_bored if m_act != best_bored else "Outside / Fresh Air Reset"
-            return f"🔄 **STIMULATION SHIFT ({mins_awake}m / {target_ww}m WW):** Move immediately to **{next_move}**. Do not start nap wind-down until **{target_ww - 10}m** awake.{status_tail}"
+                return f"🧷 **CHANGE DIAPER & RESET ({mins_awake}m / {target_ww}m WW):** Change his diaper ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle), then continue **{m_act or best_bored}** until **{target_ww - 10}m** awake.{status_tail}"
+            if m_act in BOREDOM_ACTIONS:
+                backup_act = "Outside / Fresh Air Reset" if m_act != "Outside / Fresh Air Reset" else "New Room / Toy Switch"
+                return (
+                    f"🔄 **HOLD ON {m_act.upper()} ({mins_awake}m / {target_ww}m WW):** "
+                    f"Stay engaged here until **{target_ww - 10}m** awake (only move to **{backup_act}** if he fusses again).{status_tail}"
+                )
+            return f"🔄 **STIMULATION SHIFT ({mins_awake}m / {target_ww}m WW):** Move immediately to **{best_bored}**. Do not start nap wind-down until **{target_ww - 10}m** awake.{status_tail}"
 
     if "Final Stretch" in pace_label:
         if mins_awake < target_ww - 15:
