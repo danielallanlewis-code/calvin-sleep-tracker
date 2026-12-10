@@ -9,15 +9,19 @@ TZ = pytz.timezone("America/New_York")
 
 STANDARD_ACTIONS = [
     "Outside / Fresh Air Reset",
-    "Dark Bathroom + Fan",
+    "Dark Room / Fan Wind-Down",
     "New Room / Toy Switch",
     "Carrier / Motion Rocking",
-    "Dark Room Wind-Down",
     "Feed / Top-Off",
     "Teether / Pain Relief",
     "Aborted Crib (5m Reset)",
     "No Action Needed"
 ]
+
+ACTION_ALIASES = {
+    "Dark Bathroom + Fan": "Dark Room / Fan Wind-Down",
+    "Dark Room Wind-Down": "Dark Room / Fan Wind-Down"
+}
 
 MOOD_OPTIONS = [
     "Fussy / Bored",
@@ -26,6 +30,11 @@ MOOD_OPTIONS = [
 ]
 
 WIRED_TAGS = {"Wired / Fighting Sleep", "Crib Dance / Wired", "Night Party (Awake)"}
+
+def normalize_action(act_str):
+    if not act_str:
+        return ""
+    return ACTION_ALIASES.get(act_str.strip(), act_str.strip())
 
 # --- SMART MOBILE TIME PARSER (HANDLES 24-HR VS 12-HR PM CONFUSION) ---
 def resolve_mobile_time(t_val, now_dt):
@@ -87,7 +96,7 @@ def analyze_intelligence(sleep_df, mood_df):
     slot_targets = {1: 110, 2: 125, 3: 135, "bed": 155}
     sample_count = 0
     calibration_note = "5-mo progressive baseline (110m → 125m → 135m → 155m bed)"
-    best_calm_action = "Dark Bathroom + Fan"
+    best_calm_action = "Dark Room / Fan Wind-Down"
     best_boredom_action = "Outside / Fresh Air Reset"
     action_stats = []
     overnight_insights = []
@@ -164,7 +173,8 @@ def analyze_intelligence(sleep_df, mood_df):
     if not mood_df.empty:
         valid_m = mood_df[mood_df["action_taken"].fillna("").str.strip() != ""].copy()
         if not valid_m.empty:
-            for act, grp in valid_m.groupby("action_taken"):
+            valid_m["norm_action"] = valid_m["action_taken"].apply(normalize_action)
+            for act, grp in valid_m.groupby("norm_action"):
                 uses = len(grp)
                 fast_sleeps = 0
                 solid_naps = 0
@@ -190,13 +200,13 @@ def analyze_intelligence(sleep_df, mood_df):
                 })
 
             stats_df = pd.DataFrame(action_stats).sort_values(by=["_score", "Uses"], ascending=False)
-            calm_candidates = valid_m[valid_m["mood_tag"] == "Cortisol Screech"]["action_taken"].tolist()
+            calm_candidates = valid_m[valid_m["mood_tag"] == "Cortisol Screech"]["norm_action"].tolist()
             if calm_candidates:
                 best_calm_row = stats_df[stats_df["Action"].isin(calm_candidates)]
                 if not best_calm_row.empty:
                     best_calm_action = best_calm_row.iloc[0]["Action"]
 
-            bored_candidates = valid_m[valid_m["mood_tag"] == "Fussy / Bored"]["action_taken"].tolist()
+            bored_candidates = valid_m[valid_m["mood_tag"] == "Fussy / Bored"]["norm_action"].tolist()
             if bored_candidates:
                 best_bored_row = stats_df[stats_df["Action"].isin(bored_candidates)]
                 if not best_bored_row.empty:
@@ -217,7 +227,6 @@ def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_cou
     if 0 < last_nap_mins < 35 and naps_today_count > 0:
         base_ww = max(85, base_ww - 15)
 
-    # 1. Currently Asleep
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         if active_sleep["sleep_type"] == "Nap":
@@ -230,7 +239,6 @@ def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_cou
     if not last_end_dt:
         return base_ww, "Next Target", "Log wake time", "Awaiting Wake"
 
-    # 2. Awake during Overnight Hours (7:00 PM – 5:59 AM)
     if is_overnight_hours:
         last_sleep_dur = 0
         if last_wake:
@@ -244,7 +252,6 @@ def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_cou
             return 30, "Snooze Goal", "Hold till 6:15 AM", "Early Rising Zone"
         return 60, "Night Mode", "Back to Night Sleep", "Overnight Wake"
 
-    # 3. Daytime Trajectory (6:00 AM – 6:59 PM)
     ideal_nap_dt = last_end_dt + timedelta(minutes=base_ww)
     rem_budget = max(0, 195 - total_day_mins)
 
@@ -336,14 +343,22 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
     # --- DAYTIME AWAKE GUIDANCE (6:00 AM – 6:59 PM) ---
     if recent_mood is not None:
         m_tag = recent_mood["mood_tag"]
-        m_act = recent_mood.get("action_taken", "")
+        m_act = normalize_action(recent_mood.get("action_taken", ""))
         if m_tag == "Cortisol Screech":
             hunger_nudge = f" Also due to eat ({mins_since_feed}m since {last_feed_type})—offer milk once calm." if is_hungry_due else ""
+            already_on_best = (m_act == best_calm)
             if mins_awake >= 85:
+                if already_on_best:
+                    return (
+                        f"🧯 **Early Wall / De-Escalation ({mins_awake}m awake):** On **{m_act}** (your #1 calm reset). "
+                        f"Hold steady in the dark until he settles rather than waiting.{hunger_nudge}"
+                    )
                 return (
                     f"🧯 **Early Wall / De-Escalation ({mins_awake}m awake):** Logged *{m_act}*. "
-                    f"Use **{best_calm}** and go straight into dark wind-down now instead of waiting.{hunger_nudge}"
+                    f"If still escalating after 5m, switch to **{best_calm}** and settle now.{hunger_nudge}"
                 )
+            if already_on_best:
+                return f"🧯 **Active De-Escalation ({mins_awake}m awake):** On **{m_act}** (your #1 calm reset)—keep stimulation zero until calm.{hunger_nudge}"
             return (
                 f"🧯 **Active De-Escalation ({mins_awake}m awake):** Logged *{m_act}*. "
                 f"Top proven reset: **{best_calm}**.{hunger_nudge}"
@@ -360,9 +375,10 @@ def get_recommendation(active_sleep, active_feed, last_wake, mins_awake, target_
                     f"At {mins_awake}m awake, offer a full feed now so hunger doesn't cut the next nap short."
                 )
             fed_note = f"Fed {mins_since_feed}m ago (not hunger). " if recently_fed else ""
+            alt_tip = f" (or try **{best_bored}** next)" if m_act != best_bored else ""
             return (
-                f"🔄 **Boredom Reset Active ({mins_awake}m / {target_ww}m WW):** {fed_note}Logged *{m_act}* "
-                f"(Top reset: **{best_bored}**). Hold off on nap until **{target_ww - 10}m** awake."
+                f"🔄 **Boredom Reset Active ({mins_awake}m / {target_ww}m WW):** {fed_note}Logged *{m_act}*{alt_tip}. "
+                f"Hold off on nap until **{target_ww - 10}m** awake."
             )
 
     if "Final Stretch" in pace_label:
@@ -409,7 +425,6 @@ def render_live_war_room():
     if now.hour < 6:
         today_start -= timedelta(days=1)
 
-    # 24-hour cycle anchor (starts at 7:00 PM last night so overnight + today stay visible together)
     cycle_start = today_start - timedelta(hours=11)
     seven_days_ago_iso = (now - timedelta(days=7)).isoformat()
 
@@ -497,7 +512,6 @@ def render_live_war_room():
         active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, total_day_mins, slot_targets, now
     )
 
-    # Adjust target card immediately if mood event shifted window
     if recent_mood_event is not None:
         if recent_mood_event["mood_tag"] in WIRED_TAGS and not (now.hour >= 19 or now.hour < 6):
             target_ww += 15
@@ -644,8 +658,9 @@ def render_live_war_room():
                         m_idx = edit_mood_list.index(sel_m["mood_tag"])
                         new_m_tag = st.selectbox("Mood / Event", edit_mood_list, index=m_idx, key="edit_m_tag")
 
-                        act_list = STANDARD_ACTIONS if sel_m["action_taken"] in STANDARD_ACTIONS else [sel_m["action_taken"]] + STANDARD_ACTIONS
-                        a_idx = act_list.index(sel_m["action_taken"]) if sel_m["action_taken"] in act_list else 0
+                        norm_sel_act = normalize_action(sel_m["action_taken"])
+                        act_list = STANDARD_ACTIONS if norm_sel_act in STANDARD_ACTIONS else [norm_sel_act] + STANDARD_ACTIONS
+                        a_idx = act_list.index(norm_sel_act) if norm_sel_act in act_list else 0
                         new_m_act = st.selectbox("Action taken", act_list, index=a_idx, accept_new_options=True, key="edit_m_act")
 
                         eb1, eb2 = st.columns(2)
@@ -669,7 +684,7 @@ def render_live_war_room():
 
             elif edit_target == "Feed Log":
                 if not hist_feed_df.empty:
-                    recent_f = hist_feed_df[hist_feed_df["start_dt"] >= cycle_start].copy()
+                    recent_f = hist_feed_df[hist_feed_df["end_dt"] >= cycle_start].copy()
                     if not recent_f.empty:
                         f_options = {
                             f"{row['start_dt'].strftime('%I:%M %p').lstrip('0')} – {row['end_dt'].strftime('%I:%M %p').lstrip('0')} ({row['feed_type']}, {int(round(row['dur']))}m)": row
