@@ -40,7 +40,6 @@ last_wake = last_wake_res.data[0] if last_wake_res.data else None
 today_start = now.replace(hour=6, minute=0, second=0, microsecond=0)
 if now.hour < 6:
     today_start -= timedelta(days=1)
-today_start_iso = today_start.isoformat()
 
 seven_days_ago_iso = (now - timedelta(days=7)).isoformat()
 
@@ -68,7 +67,7 @@ if not hist_sleep_df.empty:
 
 mins_awake = 0
 last_end_dt = None
-if not active_sleep and last_wake:
+if active_sleep and last_wake:
     last_end_dt = datetime.fromisoformat(last_wake["end_time"]).astimezone(TZ)
     mins_awake = max(0, int((now - last_end_dt).total_seconds() / 60))
 
@@ -101,8 +100,7 @@ def compute_calibrated_targets(sleep_df, mood_df):
         if not (60 <= ww <= 180):
             continue
 
-        # Exclude wake windows that ended in a cortisol screech or wired crib battle
-        had_ meltdown = any(
+        had_meltdown = any(
             abs((curr_row["start_dt"] - m_ts).total_seconds()) <= 1800
             for m_ts in overtired_times
         )
@@ -147,8 +145,6 @@ def get_next_target_label(active_sleep, last_end_dt, target_ww, total_day_mins, 
     cutoff_dt = now.replace(hour=17, minute=35, second=0, microsecond=0)
 
     if ideal_nap_dt >= cutoff_dt or now >= cutoff_dt:
-        bed_early = max(now + timedelta(minutes=15), last_end_dt + timedelta(minutes=110))
-        bed_target = bed_early.replace(hour=19, minute=30) if bed_early.hour < 19 else bed_early
         return "Target Bedtime", "7:15–7:45 PM"
 
     return "Sweet Spot Nap", ideal_nap_dt.strftime("%I:%M %p").lstrip("0")
