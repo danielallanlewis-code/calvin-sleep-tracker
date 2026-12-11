@@ -2,6 +2,7 @@ import streamlit as st
 from supabase import create_client
 from datetime import datetime, timedelta
 import pandas as pd
+import altair as alt
 import pytz
 
 st.set_page_config(page_title="Calvin Sleep War Room", page_icon="🍼", layout="centered")
@@ -76,6 +77,247 @@ def classify_feed(start_dt, end_dt, learned_full_mins=10, is_overnight=False):
     if dur_mins >= learned_full_mins:
         return "Full Feed", dur_mins
     return "Top-Off / Snack", dur_mins
+
+# --- HUCKLEBERRY-STYLE 7:00 AM TO 6:59 AM VISUAL TIMELINE BUILDER ---
+def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df, mood_df, active_sleep, active_feed, now):
+    # Background shading: Day hours (7:00 AM - 7:00 PM) vs Night hours (7:00 PM - 6:59 AM)
+    day_end_dt = win_start + timedelta(hours=12)
+    bg_df = pd.DataFrame([
+        {
+            "x0": win_start.isoformat(),
+            "x1": day_end_dt.isoformat(),
+            "zone": "Day Hours (7 AM – 7 PM)",
+            "bg_color": "#262b36"
+        },
+        {
+            "x0": day_end_dt.isoformat(),
+            "x1": win_end.isoformat(),
+            "zone": "Night Hours (7 PM – 7 AM)",
+            "bg_color": "#131824"
+        }
+    ])
+
+    tracks = ["Sleep", "Feeds", "Diapers", "Moods"]
+    track_bg_rows = []
+    for tr in tracks:
+        for _, b_row in bg_df.iterrows():
+            track_bg_rows.append({
+                "Track": tr,
+                "x0": b_row["x0"],
+                "x1": b_row["x1"],
+                "Zone": b_row["zone"]
+            })
+    track_bg_df = pd.DataFrame(track_bg_rows)
+
+    bar_rows = []
+    point_rows = []
+
+    # 1. Completed Sleep Windows
+    if not sleep_df.empty:
+        s_clip = sleep_df[(sleep_df["end_dt"] > win_start) & (sleep_df["start_dt"] < win_end)].copy()
+        for _, r in s_clip.iterrows():
+            s_dt = max(win_start, r["start_dt"])
+            e_dt = min(win_end, r["end_dt"])
+            dur_m = max(2, int(round((e_dt - s_dt).total_seconds() / 60)))
+            s_kind = "Night Sleep" if r["sleep_type"] == "Night" else "Nap"
+            bar_rows.append({
+                "Track": "Sleep",
+                "x0": s_dt.isoformat(),
+                "x1": e_dt.isoformat(),
+                "Category": s_kind,
+                "Window": f"{r['start_dt'].strftime('%I:%M %p').lstrip('0')} – {r['end_dt'].strftime('%I:%M %p').lstrip('0')}",
+                "Duration": fmt_hm(int(round(r["dur"]))),
+                "By": r.get("logged_by", "")
+            })
+
+    # Active Sleep Window (if viewing current cycle)
+    if active_sleep and win_start <= now <= win_end:
+        as_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
+        if now > win_start and as_dt < win_end:
+            s_dt = max(win_start, as_dt)
+            dur_m = max(2, int(round((now - s_dt).total_seconds() / 60)))
+            s_kind = "Night Sleep" if active_sleep["sleep_type"] == "Night" else "Nap"
+            bar_rows.append({
+                "Track": "Sleep",
+                "x0": s_dt.isoformat(),
+                "x1": now.isoformat(),
+                "Category": s_kind,
+                "Window": f"{as_dt.strftime('%I:%M %p').lstrip('0')} – Now (Active)",
+                "Duration": fmt_hm(dur_m),
+                "By": active_sleep.get("logged_by", "")
+            })
+
+    # 2. Completed Feed Windows
+    if not feed_df.empty:
+        f_clip = feed_df[(feed_df["end_dt"] > win_start) & (feed_df["start_dt"] < win_end)].copy()
+        for _, r in f_clip.iterrows():
+            s_dt = max(win_start, r["start_dt"])
+            e_dt = min(win_end, r["end_dt"])
+            # Give short feeds at least a 5-min visual width so they stay clearly visible on a 24h bar
+            vis_end = max(e_dt, min(win_end, s_dt + timedelta(minutes=5)))
+            bar_rows.append({
+                "Track": "Feeds",
+                "x0": s_dt.isoformat(),
+                "x1": vis_end.isoformat(),
+                "Category": r["feed_type"],
+                "Window": f"{r['start_dt'].strftime('%I:%M %p').lstrip('0')} – {r['end_dt'].strftime('%I:%M %p').lstrip('0')}",
+                "Duration": f"{int(round(r['dur']))}m",
+                "By": r.get("logged_by", "")
+            })
+
+    if active_feed and win_start <= now <= win_end:
+        af_dt = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
+        if now > win_start and af_dt < win_end:
+            s_dt = max(win_start, af_dt)
+            vis_end = max(now, min(win_end, s_dt + timedelta(minutes=5)))
+            dur_m = max(1, int(round((now - af_dt).total_seconds() / 60)))
+            bar_rows.append({
+                "Track": "Feeds",
+                "x0": s_dt.isoformat(),
+                "x1": vis_end.isoformat(),
+                "Category": "Full Feed",
+                "Window": f"{af_dt.strftime('%I:%M %p').lstrip('0')} – Now (Active)",
+                "Duration": f"{dur_m}m",
+                "By": active_feed.get("logged_by", "")
+            })
+
+    # 3. Diaper Events (Point Markers)
+    if not diaper_df.empty:
+        d_clip = diaper_df[(diaper_df["ts_dt"] >= win_start) & (diaper_df["ts_dt"] <= win_end)].copy()
+        for _, r in d_clip.iterrows():
+            point_rows.append({
+                "Track": "Diapers",
+                "x": r["ts_dt"].isoformat(),
+                "Category": r["diaper_type"],
+                "Time": r["ts_dt"].strftime("%I:%M %p").lstrip("0"),
+                "Detail": r["diaper_type"],
+                "By": r.get("logged_by", "")
+            })
+
+    # 4. Mood Events (Point Markers)
+    if not mood_df.empty:
+        m_clip = mood_df[(mood_df["ts_dt"] >= win_start) & (mood_df["ts_dt"] <= win_end)].copy()
+        for _, r in m_clip.iterrows():
+            point_rows.append({
+                "Track": "Moods",
+                "x": r["ts_dt"].isoformat(),
+                "Category": r["mood_tag"],
+                "Time": r["ts_dt"].strftime("%I:%M %p").lstrip("0"),
+                "Detail": f"{r['mood_tag']} ({r.get('action_taken', '')})",
+                "By": r.get("logged_by", "")
+            })
+
+    # Tick marks every 3 hours from 7:00 AM -> 7:00 AM
+    tick_vals = [(win_start + timedelta(hours=h)).isoformat() for h in range(0, 25, 3)]
+
+    x_scale = alt.Scale(domain=[win_start.isoformat(), win_end.isoformat()])
+    y_scale = alt.Scale(domain=tracks)
+
+    bg_layer = (
+        alt.Chart(track_bg_df)
+        .mark_rect(stroke="#333a48", strokeWidth=0.6)
+        .encode(
+            x=alt.X(
+                "x0:T",
+                scale=x_scale,
+                axis=alt.Axis(
+                    values=tick_vals,
+                    format="%-I %p",
+                    title=None,
+                    labelColor="#cbd5e1",
+                    gridColor="#334155",
+                    gridDash=[2, 2]
+                )
+            ),
+            x2="x1:T",
+            y=alt.Y(
+                "Track:N",
+                scale=y_scale,
+                axis=alt.Axis(title=None, labelColor="#f8fafc", labelFontWeight="bold", ticks=False)
+            ),
+            color=alt.Color(
+                "Zone:N",
+                scale=alt.Scale(
+                    domain=["Day Hours (7 AM – 7 PM)", "Night Hours (7 PM – 7 AM)"],
+                    range=["#252b37", "#121722"]
+                ),
+                legend=alt.Legend(orient="bottom", title=None, labelColor="#cbd5e1", columns=2)
+            )
+        )
+    )
+
+    layers = [bg_layer]
+
+    color_domain = [
+        "Nap", "Night Sleep",
+        "Full Feed", "Top-Off / Snack", "Night Feed", "Night Comfort / Snack",
+        "Wet", "Dirty", "Wet + Dirty",
+        "Fussy / Bored", "Cortisol Screech", "Wired / Fighting Sleep"
+    ]
+    color_range = [
+        "#38bdf8", "#6366f1",   # Naps (sky blue) vs Night Sleep (indigo)
+        "#fb7185", "#fda4af", "#f97316", "#fdba74",  # Feeds (coral/orange spectrum)
+        "#2dd4bf", "#facc15", "#eab308",  # Diapers (teal / gold)
+        "#e879f9", "#ef4444", "#a855f7"   # Moods (fuchsia / red / purple)
+    ]
+
+    if bar_rows:
+        bars_df = pd.DataFrame(bar_rows)
+        bars_layer = (
+            alt.Chart(bars_df)
+            .mark_bar(cornerRadius=4, height=22)
+            .encode(
+                x=alt.X("x0:T", scale=x_scale),
+                x2="x1:T",
+                y=alt.Y("Track:N", scale=y_scale),
+                color=alt.Color(
+                    "Category:N",
+                    scale=alt.Scale(domain=color_domain, range=color_range),
+                    legend=alt.Legend(orient="bottom", title=None, labelColor="#cbd5e1", columns=3)
+                ),
+                tooltip=["Track:N", "Category:N", "Window:N", "Duration:N", "By:N"]
+            )
+        )
+        layers.append(bars_layer)
+
+    if point_rows:
+        pts_df = pd.DataFrame(point_rows)
+        pts_layer = (
+            alt.Chart(pts_df)
+            .mark_point(filled=True, size=115, shape="diamond", stroke="#0f172a", strokeWidth=1)
+            .encode(
+                x=alt.X("x:T", scale=x_scale),
+                y=alt.Y("Track:N", scale=y_scale),
+                color=alt.Color(
+                    "Category:N",
+                    scale=alt.Scale(domain=color_domain, range=color_range),
+                    legend=None
+                ),
+                tooltip=["Track:N", "Time:N", "Detail:N", "By:N"]
+            )
+        )
+        layers.append(pts_layer)
+
+    # Current time marker line if within selected 24h bar
+    if win_start <= now <= win_end:
+        now_df = pd.DataFrame([{"now_x": now.isoformat(), "Label": f"Now ({now.strftime('%I:%M %p').lstrip('0')})"}])
+        now_rule = (
+            alt.Chart(now_df)
+            .mark_rule(color="#f43f5e", strokeWidth=2)
+            .encode(
+                x=alt.X("now_x:T", scale=x_scale),
+                tooltip=["Label:N"]
+            )
+        )
+        layers.append(now_rule)
+
+    chart = (
+        alt.layer(*layers)
+        .resolve_scale(color="independent")
+        .properties(height=210)
+        .configure_view(strokeWidth=0)
+    )
+    return chart
 
 # --- SIMPLE FAMILY PIN GATE ---
 if "authenticated" not in st.session_state:
@@ -1277,7 +1519,28 @@ def render_live_war_room():
                     }).execute()
                     st.rerun()
 
-    # --- 24-HOUR TIMELINE (LAST NIGHT + TODAY) ---
+    # --- HUCKLEBERRY-STYLE 7:00 AM -> 6:59 AM 24-HOUR VISUAL TIMELINE ---
+    st.subheader("📊 24-Hour Visual Rhythm (7:00 AM – 6:59 AM)")
+    hb_anchor = now.replace(hour=7, minute=0, second=0, microsecond=0)
+    if now.hour < 7:
+        hb_anchor -= timedelta(days=1)
+
+    view_day = st.radio(
+        "Timeline Window:",
+        ["Current Cycle (7 AM – 6:59 AM)", "Previous Cycle (Yesterday)"],
+        horizontal=True,
+        label_visibility="collapsed"
+    )
+    win_start = hb_anchor if "Current" in view_day else (hb_anchor - timedelta(days=1))
+    win_end = win_start + timedelta(hours=23, minutes=59, seconds=59)
+
+    timeline_chart = build_huckleberry_timeline(
+        win_start, win_end, hist_sleep_df, hist_feed_df, hist_diaper_df, hist_mood_df,
+        active_sleep, active_feed, now
+    )
+    st.altair_chart(timeline_chart, use_container_width=True)
+
+    # --- 24-HOUR TIMELINE TABLES (LAST NIGHT + TODAY) ---
     st.subheader("Last 24h Sleep, Feed, Diaper & Mood Log")
 
     if not hist_sleep_df.empty:
