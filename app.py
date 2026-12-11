@@ -8,6 +8,28 @@ import pytz
 st.set_page_config(page_title="Calvin Sleep War Room", page_icon="🍼", layout="centered")
 TZ = pytz.timezone("America/New_York")
 
+# --- CUSTOM CSS TO PREVENT METRIC ELLIPSIS TRUNCATION ---
+st.markdown(
+    """
+    <style>
+    [data-testid="stMetricValue"] {
+        font-size: 1.45rem !important;
+        line-height: 1.2 !important;
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: unset !important;
+    }
+    [data-testid="stMetricLabel"] {
+        font-size: 0.85rem !important;
+    }
+    [data-testid="stMetricDelta"] {
+        font-size: 0.8rem !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True
+)
+
 STANDARD_ACTIONS = [
     "Outside / Fresh Air Reset",
     "Dark Room / Fan Wind-Down",
@@ -1014,7 +1036,6 @@ def render_live_war_room():
         cycle_wet_cnt = sum("Wet" in str(t) for t in cycle_diapers["diaper_type"])
         cycle_dirty_cnt = sum("Dirty" in str(t) for t in cycle_diapers["diaper_type"])
 
-    # Detect post-feed gastrocolic poop window (active feed or finished <=20m ago with no diaper logged since feed started)
     post_feed_poop_check = False
     if not is_overnight_hours:
         if active_feed:
@@ -1172,15 +1193,29 @@ def render_live_war_room():
     )
     parent = st.radio("Logging as:", ["Daniel", "Ashley"], horizontal=True)
 
-    state_str = "Asleep" if active_sleep else ("Feeding" if active_feed else f"Awake ({mins_awake}m)")
+    # Clean, non-truncating metric labels & delta pills
+    if active_sleep:
+        act_s_mins = active_nap_mins if active_sleep["sleep_type"] == "Nap" else active_night_mins
+        state_val = "Asleep"
+        state_delta = f"{act_s_mins}m asleep"
+    elif active_feed:
+        f_s_dt = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
+        f_run_mins = max(0, int((now - f_s_dt).total_seconds() / 60))
+        state_val = "Feeding"
+        state_delta = f"{f_run_mins}m feeding"
+    else:
+        state_val = "Awake"
+        state_delta = f"{mins_awake}m awake"
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("State", state_str)
+    c1.metric("State", state_val, delta=state_delta)
     if is_overnight_hours:
         night_hrs = round(live_night_sleep_mins / 60, 1)
-        c2.metric("Night Sleep", f"{night_hrs}h", delta=f"{night_wakes_count} wakes")
+        wake_word = "wake" if night_wakes_count == 1 else "wakes"
+        c2.metric("Night Sleep", f"{night_hrs}h", delta=f"{night_wakes_count} {wake_word}")
     else:
-        c2.metric("Day Sleep", f"{live_day_sleep_mins}m / 195m", delta=f"{live_nap_count} naps")
+        nap_word = "nap" if live_nap_count == 1 else "naps"
+        c2.metric("Day Sleep", f"{live_day_sleep_mins}m / 195m", delta=f"{live_nap_count} {nap_word}")
     c3.metric(target_label, target_val)
     c4.metric("Next Feed", next_feed_str, delta=next_feed_delta)
 
