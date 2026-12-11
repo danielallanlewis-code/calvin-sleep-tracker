@@ -38,6 +38,7 @@ st.markdown(
 STANDARD_ACTIONS = [
     "Outside / Fresh Air Reset",
     "New Room / Toy Switch",
+    "Car Ride / Errands",
     "Dark Room / Fan Wind-Down",
     "Crib Pause / Parent Breather (3–5m)",
     "Feed Offered / Refused",
@@ -73,7 +74,7 @@ DAYTIME_BOREDOM_ACTIONS = {
     "Outside / Fresh Air Reset",
     "Carrier / Motion Rocking"
 }
-ACTIVE_RESET_ACTIONS = DAYTIME_BOREDOM_ACTIONS | {"Early Wind-Down / Bedtime Reading"}
+ACTIVE_RESET_ACTIONS = DAYTIME_BOREDOM_ACTIONS | {"Car Ride / Errands", "Early Wind-Down / Bedtime Reading"}
 
 def normalize_action(act_str):
     if not act_str:
