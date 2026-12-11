@@ -67,25 +67,13 @@ def resolve_mobile_time(t_val, now_dt):
     return dt
 
 # --- AUTO-CLASSIFY FEED BY WINDOW DURATION & TIME OF DAY ---
-def classify_feed(start_dt, end_dt, learned_full_mins=10):
+def classify_feed(start_dt, end_dt, learned_full_mins=10, is_overnight=False):
     dur_mins = max(1, int(round((end_dt - start_dt).total_seconds() / 60)))
-    if start_dt.hour >= 21 or start_dt.hour < 6:
+    if is_overnight or start_dt.hour < 6:
         return "Night Feed", dur_mins
     if dur_mins >= learned_full_mins:
         return "Full Feed", dur_mins
     return "Top-Off / Snack", dur_mins
-
-# --- HELPER: TRUE OVERNIGHT STATE CHECK (ONLY AFTER NIGHT SLEEP HAS STARTED) ---
-def check_is_overnight(active_sleep, last_wake, now):
-    if now.hour < 6:
-        return True
-    if active_sleep and active_sleep.get("sleep_type") == "Night":
-        return True
-    if now.hour >= 18 and last_wake and last_wake.get("sleep_type") == "Night":
-        lw_end = datetime.fromisoformat(last_wake["end_time"]).astimezone(TZ)
-        if lw_end.date() == now.date() and lw_end.hour >= 17:
-            return True
-    return False
 
 # --- SIMPLE FAMILY PIN GATE ---
 if "authenticated" not in st.session_state:
@@ -147,7 +135,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
             curr_f = f_sorted.iloc[i]
             gap = (curr_f["start_dt"] - prev_f["end_dt"]).total_seconds() / 60
             if 60 <= gap <= 360:
-                if 6 <= prev_f["end_dt"].hour < 21:
+                if prev_f["feed_type"] != "Night Feed" and (6 <= prev_f["end_dt"].hour < 21):
                     if prev_f["feed_type"] == "Full Feed":
                         day_gaps.append(gap)
                 else:
@@ -363,8 +351,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
     )
 
 # --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR ---
-def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now):
-    is_overnight_hours = check_is_overnight(active_sleep, last_wake, now)
+def evaluate_day_trajectory(active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now, is_overnight_hours):
     next_nap_num = naps_today_count + 1
     bucket = 1 if next_nap_num == 1 else (2 if next_nap_num == 2 else 3)
     base_ww = slot_targets[bucket]
@@ -478,7 +465,7 @@ def get_recommendation(
     diaper_fuss_threshold = int(learned_diaper_gap * 0.70)
     diaper_due = (mins_since_diaper is not None) and (mins_since_diaper >= diaper_due_threshold)
 
-    # --- OVERNIGHT AWAKE COMMANDS (ONLY AFTER NIGHT SLEEP HAS BEGUN) ---
+    # --- OVERNIGHT AWAKE COMMANDS (ACTIVE ONCE FIRST NIGHT SLEEP IS LOGGED) ---
     if is_overnight_hours:
         last_sleep_dur = 0
         if last_wake:
@@ -647,6 +634,7 @@ def render_live_war_room():
     naps_today_count = 0
     morning_wake_str = "Not logged"
     first_wake_dt = None
+    tonight_has_started = False
 
     if not hist_sleep_df.empty:
         hist_sleep_df["start_dt"] = pd.to_datetime(hist_sleep_df["start_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
@@ -668,11 +656,18 @@ def render_live_war_room():
             last_nap_rescued = bool(today_naps.iloc[-1]["rescued"])
             naps_today_count = len(today_naps)
 
-        tonight_cutoff = today_start + timedelta(hours=11)
-        tonight_sleeps = hist_sleep_df[(hist_sleep_df["sleep_type"] == "Night") & (hist_sleep_df["start_dt"] >= tonight_cutoff)]
+        # Any Night sleep starting after morning wake-up (e.g., >= 12:00 PM of sleep-day) begins tonight's night cycle
+        evening_night_cutoff = today_start + timedelta(hours=6)
+        tonight_sleeps = hist_sleep_df[(hist_sleep_df["sleep_type"] == "Night") & (hist_sleep_df["start_dt"] >= evening_night_cutoff)]
         if not tonight_sleeps.empty:
+            tonight_has_started = True
             total_night_mins = int(tonight_sleeps["dur"].sum())
             night_wakes_count = max(0, len(tonight_sleeps) - 1)
+
+    if active_sleep and active_sleep.get("sleep_type") == "Night":
+        tonight_has_started = True
+
+    is_overnight_hours = tonight_has_started or (now.hour < 6)
 
     mins_awake = 0
     last_end_dt = None
@@ -769,10 +764,8 @@ def render_live_war_room():
         learned_day_feed_gap, learned_night_feed_gap, learned_diaper_gap
     ) = analyze_intelligence(hist_sleep_df, hist_mood_df, hist_feed_df, hist_diaper_df)
 
-    is_overnight_hours = check_is_overnight(active_sleep, last_wake, now)
-
     target_ww, target_label, target_val, pace_label, target_dt = evaluate_day_trajectory(
-        active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now
+        active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now, is_overnight_hours
     )
 
     if recent_mood_event is not None:
@@ -897,7 +890,7 @@ def render_live_war_room():
                 st.rerun()
         else:
             f_start_dt = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
-            auto_type, auto_mins = classify_feed(f_start_dt, now, learned_full_mins)
+            auto_type, auto_mins = classify_feed(f_start_dt, now, learned_full_mins, is_overnight_hours)
             if st.button(f"✅ Finish Feed ({auto_mins}m → {auto_type})", use_container_width=True, type="primary"):
                 db.table("feed_logs").update({
                     "end_time": now.isoformat(),
@@ -1027,7 +1020,7 @@ def render_live_war_room():
                             upd_fe = resolve_mobile_time(new_f_end, now)
                             if upd_fs > upd_fe:
                                 upd_fs -= timedelta(days=1)
-                            upd_ftype, _ = classify_feed(upd_fs, upd_fe, learned_full_mins)
+                            upd_ftype, _ = classify_feed(upd_fs, upd_fe, learned_full_mins, is_overnight_hours)
                             db.table("feed_logs").update({
                                 "timestamp": upd_fs.isoformat(),
                                 "end_time": upd_fe.isoformat(),
@@ -1130,7 +1123,7 @@ def render_live_war_room():
                 fe_dt = resolve_mobile_time(past_feed_e, now)
                 if fs_dt > fe_dt:
                     fs_dt -= timedelta(days=1)
-                auto_ftype, _ = classify_feed(fs_dt, fe_dt, learned_full_mins)
+                auto_ftype, _ = classify_feed(fs_dt, fe_dt, learned_full_mins, is_overnight_hours)
                 db.table("feed_logs").insert({
                     "timestamp": fs_dt.isoformat(),
                     "end_time": fe_dt.isoformat(),
