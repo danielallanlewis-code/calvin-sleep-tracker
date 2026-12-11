@@ -659,7 +659,7 @@ def get_recommendation(
     last_nap_rescued, hunger_threshold, learned_diaper_gap, next_feed_str,
     mins_until_feed, mins_until_diaper, feed_after_bedtime, bedtime_feed_time_str,
     bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
-    ww_fussy_count, ww_screech_count, fatigue_override
+    ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check
 ):
     if active_feed:
         f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
@@ -669,7 +669,8 @@ def get_recommendation(
             if is_overnight_hours
             else ("Full Feed" if feeding_mins >= 10 else "Top-Off / Snack")
         )
-        return f"🍼 **Feeding Active ({feeding_mins}m):** Tracking as **{auto_label}**. Tap **Finish Feed** when he unlatches."
+        poop_note = " • 💩 **Check diaper right after feed (change immediately if dirty)**" if (not is_overnight_hours and post_feed_poop_check) else ""
+        return f"🍼 **Feeding Active ({feeding_mins}m):** Tracking as **{auto_label}**. Tap **Finish Feed** when he unlatches.{poop_note}"
 
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
@@ -743,7 +744,7 @@ def get_recommendation(
             f"Feed not due until **{next_feed_str}** ({mins_until_feed}m left). Avoid a short comfort latch; rock/pat in pitch darkness back to sleep."
         )
 
-    # --- DAYTIME STATUS FOOTER (BEDTIME & PRE-NAP COLLISION AWARE) ---
+    # --- DAYTIME STATUS FOOTER (POST-FEED POOP CHECK & BEDTIME AWARE) ---
     status_parts = []
     if next_feed_str not in ("Log feed", "Feeding"):
         if bedtime_feed_done:
@@ -757,7 +758,9 @@ def get_recommendation(
         else:
             status_parts.append("🍼 Feed: **Due Now**")
 
-    if not is_final_stretch and mins_until_diaper is not None:
+    if post_feed_poop_check:
+        status_parts.append("💩 **Post-feed poop check now** (change immediately if dirty)")
+    elif not is_final_stretch and mins_until_diaper is not None:
         if mins_until_diaper > 0:
             status_parts.append(f"🧷 Diaper check in **{mins_until_diaper}m**")
         else:
@@ -854,7 +857,7 @@ def get_recommendation(
         return f"⚡ **LOWER STIMULATION ({mins_awake}m / {target_ww}m WW{rescue_note}):** Transition to quiet play now. Start dark wind-down in exactly **{target_ww - 10 - mins_awake}m**.{status_tail}"
 
     if target_ww - 10 <= mins_awake <= target_ww + 5:
-        diaper_cmd = " Change diaper first, then go" if diaper_due else " Go"
+        diaper_cmd = " Change diaper first, then go" if (diaper_due or post_feed_poop_check) else " Go"
         return f"🎯 **START WIND-DOWN NOW ({mins_awake}m awake{rescue_note}):**{diaper_cmd} straight into your 10-min dark room routine. If he screeches past 5m, abort and reset outside.{status_tail}"
 
     return f"🚨 **OVERTIRED — SETTLE IMMEDIATELY ({mins_awake}m awake):** Past {target_ww}m window. Use **{best_calm}** or motion rocking right now.{status_tail}"
@@ -964,6 +967,7 @@ def render_live_war_room():
 
     mins_since_feed = None
     last_feed_type = None
+    last_feed_start_dt = None
     last_feed_end_dt = None
     last_feed_str = "Not logged"
     learned_full_mins = 10
@@ -981,6 +985,7 @@ def render_live_war_room():
             learned_full_mins = max(8, min(18, med_feed))
 
         latest_feed = hist_feed_df.iloc[0]
+        last_feed_start_dt = latest_feed["start_dt"]
         last_feed_end_dt = latest_feed["end_dt"]
         mins_since_feed = max(0, int((now - last_feed_end_dt).total_seconds() / 60))
         last_feed_type = latest_feed["feed_type"]
@@ -991,13 +996,15 @@ def render_live_war_room():
         cycle_feed_mins = int(round(cycle_feeds["dur"].sum())) if not cycle_feeds.empty else 0
 
     mins_since_diaper = None
+    latest_diaper_dt = None
     diaper_summary_str = "0 today"
     cycle_wet_cnt = 0
     cycle_dirty_cnt = 0
     if not hist_diaper_df.empty:
         hist_diaper_df["ts_dt"] = pd.to_datetime(hist_diaper_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
         latest_diaper = hist_diaper_df.iloc[0]
-        mins_since_diaper = max(0, int((now - latest_diaper["ts_dt"]).total_seconds() / 60))
+        latest_diaper_dt = latest_diaper["ts_dt"]
+        mins_since_diaper = max(0, int((now - latest_diaper_dt).total_seconds() / 60))
         today_diapers = hist_diaper_df[hist_diaper_df["ts_dt"] >= today_start]
         wet_cnt = sum("Wet" in str(t) for t in today_diapers["diaper_type"])
         dirty_cnt = sum("Dirty" in str(t) for t in today_diapers["diaper_type"])
@@ -1006,6 +1013,17 @@ def render_live_war_room():
         cycle_diapers = hist_diaper_df[hist_diaper_df["ts_dt"] >= cycle_start]
         cycle_wet_cnt = sum("Wet" in str(t) for t in cycle_diapers["diaper_type"])
         cycle_dirty_cnt = sum("Dirty" in str(t) for t in cycle_diapers["diaper_type"])
+
+    # Detect post-feed gastrocolic poop window (active feed or finished <=20m ago with no diaper logged since feed started)
+    post_feed_poop_check = False
+    if not is_overnight_hours:
+        if active_feed:
+            af_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
+            if latest_diaper_dt is None or latest_diaper_dt < af_start:
+                post_feed_poop_check = True
+        elif last_feed_start_dt and mins_since_feed is not None and mins_since_feed <= 20:
+            if latest_diaper_dt is None or latest_diaper_dt < last_feed_start_dt:
+                post_feed_poop_check = True
 
     effective_wake_dt = first_wake_dt
     if not effective_wake_dt:
@@ -1173,7 +1191,7 @@ def render_live_war_room():
         hunger_threshold, learned_diaper_gap, next_feed_str,
         mins_until_feed, mins_until_diaper, feed_after_bedtime, bedtime_feed_time_str,
         bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
-        ww_fussy_count, ww_screech_count, fatigue_override
+        ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check
     ))
     debt_tag = " • Short-night -10m WW trim" if sleep_debt_trim > 0 else ""
     st.caption(f"🧠 {cal_note} • Full feed: ≥{learned_full_mins}m{debt_tag}")
