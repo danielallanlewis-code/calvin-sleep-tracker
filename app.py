@@ -70,6 +70,8 @@ def resolve_mobile_time(t_val, now_dt):
 def classify_feed(start_dt, end_dt, learned_full_mins=10, is_overnight=False):
     dur_mins = max(1, int(round((end_dt - start_dt).total_seconds() / 60)))
     if is_overnight or start_dt.hour < 6:
+        if dur_mins < 6:
+            return "Night Comfort / Snack", dur_mins
         return "Night Feed", dur_mins
     if dur_mins >= learned_full_mins:
         return "Full Feed", dur_mins
@@ -135,10 +137,10 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
             curr_f = f_sorted.iloc[i]
             gap = (curr_f["start_dt"] - prev_f["end_dt"]).total_seconds() / 60
             if 60 <= gap <= 360:
-                if prev_f["feed_type"] != "Night Feed" and (6 <= prev_f["end_dt"].hour < 21):
+                if prev_f["feed_type"] not in {"Night Feed", "Night Comfort / Snack"} and (6 <= prev_f["end_dt"].hour < 21):
                     if prev_f["feed_type"] == "Full Feed":
                         day_gaps.append(gap)
-                else:
+                elif prev_f["feed_type"] == "Night Feed":
                     night_gaps.append(gap)
 
         if len(day_gaps) >= 3:
@@ -424,7 +426,11 @@ def get_recommendation(
     if active_feed:
         f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
         feeding_mins = max(0, int((now - f_start).total_seconds() / 60))
-        auto_label = "Night Feed" if is_overnight_hours else ("Full Feed" if feeding_mins >= 10 else "Top-Off / Snack")
+        auto_label = (
+            ("Night Comfort / Snack" if feeding_mins < 6 else "Night Feed")
+            if is_overnight_hours
+            else ("Full Feed" if feeding_mins >= 10 else "Top-Off / Snack")
+        )
         return f"🍼 **Feeding Active ({feeding_mins}m):** Logging as **{auto_label}**. Tap **Finish Feed** the second he unlatches."
 
     if active_sleep:
@@ -496,7 +502,7 @@ def get_recommendation(
             )
         return (
             f"🌙 **SOOTHE ONLY — DO NOT FEED ({mins_awake}m awake):** "
-            f"Feed not due until **{next_feed_str}** ({mins_until_feed}m left). Rock/pat in pitch darkness back to sleep."
+            f"Feed not due until **{next_feed_str}** ({mins_until_feed}m left). Avoid a short comfort latch; rock/pat in pitch darkness back to sleep."
         )
 
     # --- DAYTIME STATUS FOOTER (BEDTIME-AWARE: SUPPRESSES POST-BEDTIME DIAPER/FEED NOISE) ---
@@ -704,7 +710,7 @@ def render_live_war_room():
         hist_feed_df["end_dt"] = pd.to_datetime(hist_feed_df["end_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
         hist_feed_df["dur"] = (hist_feed_df["end_dt"] - hist_feed_df["start_dt"]).dt.total_seconds() / 60
 
-        day_feeds_only = hist_feed_df[hist_feed_df["feed_type"] != "Night Feed"]
+        day_feeds_only = hist_feed_df[~hist_feed_df["feed_type"].isin(["Night Feed", "Night Comfort / Snack"])]
         if len(day_feeds_only) >= 4:
             med_feed = int(day_feeds_only["dur"].median())
             learned_full_mins = max(8, min(18, med_feed))
@@ -802,7 +808,9 @@ def render_live_war_room():
             if "Sweet Spot" in target_label or "Bedtime" in target_label:
                 target_val = "Now (Wind Down)"
 
-    if last_feed_type == "Top-Off / Snack":
+    if last_feed_type == "Night Comfort / Snack":
+        hunger_threshold = 45
+    elif last_feed_type == "Top-Off / Snack":
         hunger_threshold = max(85, int(learned_day_feed_gap * 0.72))
     else:
         hunger_threshold = learned_night_feed_gap if is_overnight_hours else learned_day_feed_gap
