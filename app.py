@@ -750,25 +750,28 @@ def render_live_war_room():
         if candidates:
             effective_wake_dt = min(candidates)
 
-    # Freeze daytime awake counter at the start of tonight's Night sleep
+    active_nap_mins = 0
+    active_night_mins = 0
+    if active_sleep:
+        act_s_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
+        if active_sleep["sleep_type"] == "Nap":
+            active_nap_mins = max(0, int((now - act_s_dt).total_seconds() / 60))
+        else:
+            active_night_mins = max(0, int((now - act_s_dt).total_seconds() / 60))
+
+    live_day_sleep_mins = total_day_mins + active_nap_mins
+    live_night_sleep_mins = total_night_mins + active_night_mins
+
     day_awake_mins = 0
     night_awake_mins = 0
     if effective_wake_dt and now > effective_wake_dt:
         day_end_cap = tonight_first_start_dt if (tonight_first_start_dt and tonight_first_start_dt > effective_wake_dt) else now
         elapsed_day = max(0, int((day_end_cap - effective_wake_dt).total_seconds() / 60))
-        active_nap_mins = 0
-        if active_sleep and active_sleep["sleep_type"] == "Nap":
-            act_s = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
-            active_nap_mins = max(0, int((day_end_cap - act_s).total_seconds() / 60))
-        day_awake_mins = max(0, elapsed_day - total_day_mins - active_nap_mins)
+        day_awake_mins = max(0, elapsed_day - live_day_sleep_mins)
 
         if tonight_first_start_dt and now > tonight_first_start_dt:
             elapsed_night = int((now - tonight_first_start_dt).total_seconds() / 60)
-            active_night_mins = 0
-            if active_sleep and active_sleep["sleep_type"] == "Night":
-                act_ns = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
-                active_night_mins = max(0, int((now - act_ns).total_seconds() / 60))
-            night_awake_mins = max(0, elapsed_night - total_night_mins - active_night_mins)
+            night_awake_mins = max(0, elapsed_night - live_night_sleep_mins)
 
     recent_mood_event = None
     if not active_sleep and last_end_dt and not hist_mood_df.empty:
@@ -839,13 +842,23 @@ def render_live_war_room():
         mins_until_diaper = max(0, int(learned_diaper_gap * 0.85) - mins_since_diaper)
 
     st.title("🍼 Calvin Sleep & Mood War Room")
-    awake_caption = (
-        f"☀️ Day awake: **{fmt_hm(day_awake_mins)}** • 🌙 Night awake: **{night_awake_mins}m**"
-        if is_overnight_hours
-        else f"⏱️ Awake today: **{fmt_hm(day_awake_mins)} / ~9h 15m**"
-    )
+    live_nap_count = naps_today_count + (1 if active_sleep and active_sleep["sleep_type"] == "Nap" else 0)
+    day_sleep_caption = f"💤 Day sleep: **{fmt_hm(live_day_sleep_mins)}** ({live_nap_count}n)"
+    night_sleep_caption = f"🛌 Night sleep: **{fmt_hm(live_night_sleep_mins)}**"
+
+    if is_overnight_hours:
+        sleep_awake_strip = (
+            f"☀️ Day: **{fmt_hm(day_awake_mins)}** awake / **{fmt_hm(live_day_sleep_mins)}** naps ({live_nap_count}n) • "
+            f"🌙 Night: **{fmt_hm(live_night_sleep_mins)}** sleep / **{night_awake_mins}m** awake"
+        )
+    else:
+        sleep_awake_strip = (
+            f"⏱️ Day awake: **{fmt_hm(day_awake_mins)} / ~9h 15m** • "
+            f"{day_sleep_caption} • {night_sleep_caption}"
+        )
+
     st.caption(
-        f"☀️ Wake: **{morning_wake_str}** • {awake_caption} • "
+        f"☀️ Wake: **{morning_wake_str}** • {sleep_awake_strip} • "
         f"🍼 Fed: **{last_feed_str}** • 🧷 **{diaper_summary_str}**"
     )
     parent = st.radio("Logging as:", ["Daniel", "Ashley"], horizontal=True)
@@ -855,10 +868,10 @@ def render_live_war_room():
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("State", state_str)
     if is_overnight_hours:
-        night_hrs = round(total_night_mins / 60, 1)
+        night_hrs = round(live_night_sleep_mins / 60, 1)
         c2.metric("Night Sleep", f"{night_hrs}h", delta=f"{night_wakes_count} wakes")
     else:
-        c2.metric("Day Sleep", f"{total_day_mins}m / 195m", delta=f"{naps_today_count} naps")
+        c2.metric("Day Sleep", f"{live_day_sleep_mins}m / 195m", delta=f"{live_nap_count} naps")
     c3.metric(target_label, target_val)
     c4.metric("Next Feed", next_feed_str, delta=next_feed_delta)
 
@@ -1306,9 +1319,9 @@ def render_live_war_room():
 
     # --- 7-DAY PATTERN, RESCUE & CROSS-STREAM INTELLIGENCE ---
     with st.expander("🧠 7-Day Pattern, Rescue & Overnight Insights"):
-        total_24h_hrs = round((total_day_mins + total_night_mins) / 60, 1)
+        total_24h_hrs = round((live_day_sleep_mins + live_night_sleep_mins) / 60, 1)
         r1, r2, r3 = st.columns(3)
-        r1.metric("24h Total Sleep", f"{total_24h_hrs}h", delta=f"{fmt_hm(day_awake_mins)} awake")
+        r1.metric("24h Total Sleep", f"{total_24h_hrs}h", delta=f"{fmt_hm(day_awake_mins)} day awake")
         r2.metric("24h Feeds", f"{cycle_feed_count}", delta=f"{cycle_feed_mins}m total")
         r3.metric("24h Output", f"{cycle_wet_cnt}💧 / {cycle_dirty_cnt}💩")
 
