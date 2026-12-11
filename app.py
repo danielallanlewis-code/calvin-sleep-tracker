@@ -641,6 +641,7 @@ def render_live_war_room():
     morning_wake_str = "Not logged"
     first_wake_dt = None
     tonight_has_started = False
+    tonight_first_start_dt = None
 
     if not hist_sleep_df.empty:
         hist_sleep_df["start_dt"] = pd.to_datetime(hist_sleep_df["start_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
@@ -663,14 +664,18 @@ def render_live_war_room():
             naps_today_count = len(today_naps)
 
         evening_night_cutoff = today_start + timedelta(hours=6)
-        tonight_sleeps = hist_sleep_df[(hist_sleep_df["sleep_type"] == "Night") & (hist_sleep_df["start_dt"] >= evening_night_cutoff)]
+        tonight_sleeps = hist_sleep_df[(hist_sleep_df["sleep_type"] == "Night") & (hist_sleep_df["start_dt"] >= evening_night_cutoff)].sort_values("start_dt")
         if not tonight_sleeps.empty:
             tonight_has_started = True
+            tonight_first_start_dt = tonight_sleeps.iloc[0]["start_dt"]
             total_night_mins = int(tonight_sleeps["dur"].sum())
             night_wakes_count = max(0, len(tonight_sleeps) - 1)
 
     if active_sleep and active_sleep.get("sleep_type") == "Night":
         tonight_has_started = True
+        act_night_start = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
+        if not tonight_first_start_dt or act_night_start < tonight_first_start_dt:
+            tonight_first_start_dt = act_night_start
 
     is_overnight_hours = tonight_has_started or (now.hour < 6)
 
@@ -745,14 +750,25 @@ def render_live_war_room():
         if candidates:
             effective_wake_dt = min(candidates)
 
+    # Freeze daytime awake counter at the start of tonight's Night sleep
     day_awake_mins = 0
+    night_awake_mins = 0
     if effective_wake_dt and now > effective_wake_dt:
-        elapsed_since_morning = int((now - effective_wake_dt).total_seconds() / 60)
+        day_end_cap = tonight_first_start_dt if (tonight_first_start_dt and tonight_first_start_dt > effective_wake_dt) else now
+        elapsed_day = max(0, int((day_end_cap - effective_wake_dt).total_seconds() / 60))
         active_nap_mins = 0
         if active_sleep and active_sleep["sleep_type"] == "Nap":
             act_s = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
-            active_nap_mins = max(0, int((now - act_s).total_seconds() / 60))
-        day_awake_mins = max(0, elapsed_since_morning - total_day_mins - active_nap_mins)
+            active_nap_mins = max(0, int((day_end_cap - act_s).total_seconds() / 60))
+        day_awake_mins = max(0, elapsed_day - total_day_mins - active_nap_mins)
+
+        if tonight_first_start_dt and now > tonight_first_start_dt:
+            elapsed_night = int((now - tonight_first_start_dt).total_seconds() / 60)
+            active_night_mins = 0
+            if active_sleep and active_sleep["sleep_type"] == "Night":
+                act_ns = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
+                active_night_mins = max(0, int((now - act_ns).total_seconds() / 60))
+            night_awake_mins = max(0, elapsed_night - total_night_mins - active_night_mins)
 
     recent_mood_event = None
     if not active_sleep and last_end_dt and not hist_mood_df.empty:
@@ -823,8 +839,13 @@ def render_live_war_room():
         mins_until_diaper = max(0, int(learned_diaper_gap * 0.85) - mins_since_diaper)
 
     st.title("🍼 Calvin Sleep & Mood War Room")
+    awake_caption = (
+        f"☀️ Day awake: **{fmt_hm(day_awake_mins)}** • 🌙 Night awake: **{night_awake_mins}m**"
+        if is_overnight_hours
+        else f"⏱️ Awake today: **{fmt_hm(day_awake_mins)} / ~9h 15m**"
+    )
     st.caption(
-        f"☀️ Wake: **{morning_wake_str}** • ⏱️ Awake today: **{fmt_hm(day_awake_mins)} / ~9h 15m** • "
+        f"☀️ Wake: **{morning_wake_str}** • {awake_caption} • "
         f"🍼 Fed: **{last_feed_str}** • 🧷 **{diaper_summary_str}**"
     )
     parent = st.radio("Logging as:", ["Daniel", "Ashley"], horizontal=True)
