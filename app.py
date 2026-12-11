@@ -67,7 +67,7 @@ def resolve_mobile_time(t_val, now_dt):
         dt -= timedelta(days=1)
     return dt
 
-# --- AUTO-CLASSIFY FEED BY WINDOW DURATION & TIME OF DAY ---
+# --- AUTO-CLASSIFY FEED BY WINDOW DURATION & TIME OF DAY (KEPT FOR INTERNAL INTELLIGENCE) ---
 def classify_feed(start_dt, end_dt, learned_full_mins=10, is_overnight=False):
     dur_mins = max(1, int(round((end_dt - start_dt).total_seconds() / 60)))
     if is_overnight or start_dt.hour < 6:
@@ -555,7 +555,6 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
                 if not best_calm_row.empty:
                     best_calm_action = best_calm_row.iloc[0]["Action"]
 
-            # Strictly restrict daytime boredom engagement to non-bedtime play resets
             bored_df = pd.DataFrame(action_stats).sort_values(by=["_calm_score", "Uses"], ascending=False)
             bored_candidates = [
                 a for a in valid_m[valid_m["mood_tag"] == "Fussy / Bored"]["norm_action"].tolist()
@@ -670,14 +669,14 @@ def get_recommendation(
             if is_overnight_hours
             else ("Full Feed" if feeding_mins >= 10 else "Top-Off / Snack")
         )
-        return f"🍼 **Feeding Active ({feeding_mins}m):** Logging as **{auto_label}**. Tap **Finish Feed** the second he unlatches."
+        return f"🍼 **Feeding Active ({feeding_mins}m):** Tracking as **{auto_label}**. Tap **Finish Feed** when he unlatches."
 
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         asleep_mins = max(0, int((now - start_dt).total_seconds() / 60))
         if active_sleep["sleep_type"] == "Nap":
             current_nap_num = naps_today_count + 1
-            feed_after_wake = " • **Feed immediately upon waking**" if (mins_until_feed is not None and mins_until_feed <= 15) else (f" • Next feed: **{next_feed_str}**" if next_feed_str not in ("Log feed", "Feeding") else "")
+            feed_after_wake = " • **Offer feed upon waking**" if (mins_until_feed is not None and mins_until_feed <= 15) else (f" • Next feed: **{next_feed_str}**" if next_feed_str not in ("Log feed", "Feeding") else "")
             if current_nap_num >= 4 and asleep_mins >= 25:
                 return f"⏰ **WAKE HIM NOW (25m Bridge Cap):** End this 4th catnap now so he builds bedtime sleep pressure.{feed_after_wake}"
             if asleep_mins >= 90:
@@ -736,7 +735,7 @@ def get_recommendation(
             )
         if is_hungry_due:
             return (
-                f"🍼 **FEED IMMEDIATELY ({mins_since_feed}m / {hunger_threshold}m cycle):** "
+                f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** "
                 f"Tap **Start Feed Now**, keep lights off, skip diaper change unless dirty, and put straight back down."
             )
         return (
@@ -750,9 +749,9 @@ def get_recommendation(
         if bedtime_feed_done:
             status_parts.append(f"🍼 Bedtime feed logged ({mins_since_feed}m ago — do not wake once asleep)")
         elif feed_after_bedtime and bedtime_feed_time_str:
-            status_parts.append(f"🍼 Bedtime feed at **{bedtime_feed_time_str}** (do not wake once asleep)")
+            status_parts.append(f"🍼 Offer bedtime feed at **{bedtime_feed_time_str}** (do not wake once asleep)")
         elif pre_nap_feed_time_str:
-            status_parts.append(f"🍼 Pre-nap top-off at **{pre_nap_feed_time_str}** (before wind-down)")
+            status_parts.append(f"🍼 Offer pre-nap feed at **{pre_nap_feed_time_str}** (before wind-down)")
         elif mins_until_feed is not None and mins_until_feed > 0:
             status_parts.append(f"🍼 Next feed: **{next_feed_str}** (in {mins_until_feed}m)")
         else:
@@ -768,7 +767,7 @@ def get_recommendation(
     # --- CUMULATIVE FATIGUE OVERRIDE (MULTIPLE FUSSY RESETS OR SCREECH IN SAME WW) ---
     if fatigue_override:
         sleep_target_word = "early bedtime routine" if is_final_stretch else "early nap wind-down"
-        feed_note = " Offer a quick top-off feed first so he goes down full." if (is_hungry_due or (mins_since_feed and mins_since_feed >= int(hunger_threshold * 0.75))) else ""
+        feed_note = " Offer a feed first if he wants it before going down." if (is_hungry_due or (mins_since_feed and mins_since_feed >= int(hunger_threshold * 0.75))) else ""
         if ww_screech_count >= 1:
             return (
                 f"🧯 **EARLY SLEEP PIVOT — CORTISOL SCREECH ({mins_awake}m awake):** "
@@ -784,7 +783,7 @@ def get_recommendation(
         m_tag = recent_mood["mood_tag"]
         m_act = normalize_action(recent_mood.get("action_taken", ""))
         if m_tag == "Cortisol Screech":
-            feed_cmd = f" Offer milk right after he calms ({mins_since_feed}m since last feed)." if is_hungry_due else ""
+            feed_cmd = f" Offer a feed right after he calms ({mins_since_feed}m since last feed)." if is_hungry_due else ""
             if mins_awake >= 65:
                 if m_act == best_calm:
                     return f"🧯 **ABORT SCHEDULE — PUT DOWN NOW ({mins_awake}m awake):** Stay on **{m_act}** in the dark until he settles into sleep.{feed_cmd}{status_tail}"
@@ -801,7 +800,7 @@ def get_recommendation(
 
         if m_tag == "Fussy / Bored" and mins_awake < target_ww - 15:
             if is_hungry_due:
-                return f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Hunger is driving this fuss. Offer a full feed before continuing the wake window.{status_tail}"
+                return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Hunger may be driving this fuss—offer a feed before continuing the wake window.{status_tail}"
             if mins_since_diaper and mins_since_diaper >= diaper_fuss_threshold:
                 return f"🧷 **CHANGE DIAPER & RESET ({mins_awake}m / {target_ww}m WW):** Change his diaper ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle), then continue **{best_bored}** until **{target_ww - 10}m** awake.{status_tail}"
             if m_act in {"Feed / Top-Off", "Diaper Change"}:
@@ -810,7 +809,6 @@ def get_recommendation(
                     f"Keep him calmly engaged with **{best_bored}** until wind-down.{status_tail}"
                 )
             if m_act in ACTIVE_RESET_ACTIONS:
-                backup_act = "Early Wind-Down / Bedtime Reading" if is_final_stretch else ("Outside / Fresh Air Reset" if m_act != "Outside / Fresh Air Reset" else "New Room / Toy Switch")
                 return (
                     f"🔄 **HOLD ON {m_act.upper()} ({mins_awake}m / {target_ww}m WW):** "
                     f"Stay engaged here until **{target_ww - 10}m** awake (if he fusses again, log it to trigger an early sleep pivot).{status_tail}"
@@ -819,16 +817,16 @@ def get_recommendation(
 
     if is_final_stretch:
         if mins_awake < target_ww - 15:
-            feed_cmd = f" Offer a full feed now ({mins_since_feed}m / {hunger_threshold}m cycle)." if is_hungry_due else ""
+            feed_cmd = f" Offer a feed now ({mins_since_feed}m / {hunger_threshold}m cycle)." if is_hungry_due else ""
             return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW):** Start bath/wind-down in **{target_ww - 15 - mins_awake}m**.{feed_cmd}{status_tail}"
         needs_bed_diaper = (mins_since_diaper is not None) and (mins_since_diaper >= 45)
         diaper_cmd = " put on a fresh overnight diaper," if needs_bed_diaper else ""
-        feed_routine_cmd = "" if bedtime_feed_done else " offer final bedtime feed,"
+        feed_routine_cmd = "" if bedtime_feed_done else " offer a bedtime feed,"
         return f"🛏️ **START BEDTIME ROUTINE NOW ({mins_awake}m awake):** Finish bath,{diaper_cmd}{feed_routine_cmd} and move into dark wind-down now (do not wake once asleep).{status_tail}"
 
     if "Catnap Bridge" in pace_label:
         if is_hungry_due:
-            return f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Feed him now before starting his 4th bridge catnap wind-down in **{max(0, target_ww - 10 - mins_awake)}m**.{status_tail}"
+            return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Offer a feed now before starting his 4th bridge catnap wind-down in **{max(0, target_ww - 10 - mins_awake)}m**.{status_tail}"
         if mins_awake < target_ww - 10:
             return f"🌉 **4-NAP BRIDGE MODE ({mins_awake}m / {target_ww}m WW):** Start a quick 20–25m bridge catnap wind-down in **{target_ww - 10 - mins_awake}m** so he makes it to bedtime without melting down.{status_tail}"
         diaper_cmd = " Change diaper first, then put" if diaper_due else " Put"
@@ -836,23 +834,23 @@ def get_recommendation(
 
     if is_hungry_due and mins_awake >= target_ww - 30:
         return (
-            f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** "
-            f"Give a full feed immediately before wind-down ({max(0, target_ww - 10 - mins_awake)}m until wind-down) so hunger does not cut this nap short.{status_tail}"
+            f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** "
+            f"Offer a feed before wind-down ({max(0, target_ww - 10 - mins_awake)}m until wind-down) so hunger does not cut this nap short.{status_tail}"
         )
 
     rescue_note = " (-15m adjustment)" if ((0 < last_nap_mins < 35) or last_nap_rescued) and naps_today_count > 0 else ""
 
     if mins_awake < 80:
         if is_hungry_due:
-            return f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Too early for a nap ({mins_awake}m awake)—offer a full feed now.{status_tail}"
+            return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Too early for a nap ({mins_awake}m awake)—offer a feed now and let him take what he wants.{status_tail}"
         if diaper_due:
             return f"🧷 **CHANGE DIAPER NOW ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle):** Change him, then engage with **{best_bored}** ({mins_awake}m / {target_ww}m WW).{status_tail}"
-        topoff_note = f" Offer pre-nap top-off at **{pre_nap_feed_time_str}** before wind-down." if pre_nap_feed_time_str else ""
+        topoff_note = f" Offer a pre-nap feed around **{pre_nap_feed_time_str}** before wind-down." if pre_nap_feed_time_str else ""
         return f"🔄 **KEEP AWAKE & ENGAGED ({mins_awake}m / {target_ww}m WW • {pace_label}):** Use **{best_bored}**; wind-down starts in **{target_ww - 10 - mins_awake}m**.{topoff_note}{status_tail}"
 
     if 80 <= mins_awake < target_ww - 10:
         if is_hungry_due or pre_nap_feed_time_str:
-            return f"🍼 **PRE-NAP TOP-OFF NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Offer a quick top-off feed now before dark wind-down in **{target_ww - 10 - mins_awake}m** so hunger doesn't cut this nap short.{status_tail}"
+            return f"🍼 **OFFER PRE-NAP FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Offer a feed now before dark wind-down in **{target_ww - 10 - mins_awake}m** so hunger doesn't cut this nap short.{status_tail}"
         return f"⚡ **LOWER STIMULATION ({mins_awake}m / {target_ww}m WW{rescue_note}):** Transition to quiet play now. Start dark wind-down in exactly **{target_ww - 10 - mins_awake}m**.{status_tail}"
 
     if target_ww - 10 <= mins_awake <= target_ww + 5:
@@ -1117,12 +1115,12 @@ def render_live_war_room():
                 bedtime_feed_dt = max(now, target_dt - timedelta(minutes=15))
                 bedtime_feed_time_str = bedtime_feed_dt.strftime("%I:%M %p").lstrip("0")
                 next_feed_str = f"~{bedtime_feed_time_str}"
-                next_feed_delta = "Bedtime top-off (don't wake)"
+                next_feed_delta = "Offer bedtime feed (don't wake)"
         elif not is_overnight_hours and not active_sleep and target_dt and (target_dt - timedelta(minutes=15) <= next_feed_dt <= target_dt + timedelta(minutes=25)):
             pre_nap_dt = max(now, target_dt - timedelta(minutes=15))
             pre_nap_feed_time_str = pre_nap_dt.strftime("%I:%M %p").lstrip("0")
             next_feed_str = f"~{pre_nap_feed_time_str}"
-            next_feed_delta = "Pre-nap top-off (before nap)"
+            next_feed_delta = "Offer pre-nap feed"
         elif now >= next_feed_dt:
             next_feed_str = "Due Now"
         else:
