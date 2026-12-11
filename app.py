@@ -13,8 +13,13 @@ st.markdown(
     """
     <style>
     [data-testid="stMetricValue"] {
-        font-size: 1.45rem !important;
+        font-size: 1.4rem !important;
         line-height: 1.2 !important;
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: unset !important;
+    }
+    [data-testid="stMetricValue"] > div {
         white-space: normal !important;
         overflow: visible !important;
         text-overflow: unset !important;
@@ -643,10 +648,10 @@ def evaluate_day_trajectory(
             last_sleep_dur = int((ls_e - ls_s).total_seconds() / 60)
 
         if last_wake and last_wake["sleep_type"] == "Night" and last_sleep_dur <= 45 and now.hour >= 18:
-            return 45, "Night Mode", "False Start Reset", "Overnight Wake", None
+            return 45, "Night Mode", "False Start", "Overnight Wake", None
         if 4 <= now.hour < 6:
-            return 30, "Snooze Goal", "Hold till 6:15 AM", "Early Rising Zone", None
-        return 60, "Night Mode", "Back to Night Sleep", "Overnight Wake", None
+            return 30, "Snooze Goal", "6:15 AM", "Early Rising Zone", None
+        return 60, "Night Mode", "Night Sleep", "Overnight Wake", None
 
     ideal_nap_dt = last_end_dt + timedelta(minutes=base_ww)
     rem_budget = max(0, 195 - total_day_mins)
@@ -702,7 +707,7 @@ def get_recommendation(
         asleep_mins = max(0, int((now - start_dt).total_seconds() / 60))
         if active_sleep["sleep_type"] == "Nap":
             current_nap_num = naps_today_count + 1
-            feed_after_wake = " • **Offer feed upon waking**" if (mins_until_feed is not None and mins_until_feed <= 15) else (f" • Next feed: **{next_feed_str}**" if next_feed_str not in ("Log feed", "Feeding") else "")
+            feed_after_wake = " • **Offer feed upon waking**" if (mins_until_feed is not None and mins_until_feed <= 45) else (f" • Next feed: **{next_feed_str}**" if next_feed_str not in ("Log feed", "Feeding") else "")
             if current_nap_num >= 4 and asleep_mins >= 25:
                 return f"⏰ **WAKE HIM NOW (25m Bridge Cap):** End this 4th catnap now so he builds bedtime sleep pressure.{feed_after_wake}"
             if asleep_mins >= 90:
@@ -769,16 +774,18 @@ def get_recommendation(
             f"Feed not due until **{next_feed_str}** ({mins_until_feed}m left). Avoid a short comfort latch; rock/pat in pitch darkness back to sleep."
         )
 
-    # --- DAYTIME STATUS FOOTER (POST-FEED POOP CHECK & BEDTIME AWARE) ---
+    # --- DAYTIME STATUS FOOTER (SLEEP-PIVOT, POST-FEED POOP CHECK & BEDTIME AWARE) ---
     status_parts = []
     if next_feed_str not in ("Log feed", "Feeding"):
-        if feed_recently_refused:
+        if fatigue_override or breather_active:
+            status_parts.append("🍼 Offer feed upon waking (do not wake from nap)")
+        elif feed_recently_refused:
             status_parts.append("🍼 Feed refused recently (offer upon waking)")
         elif bedtime_feed_done:
             status_parts.append(f"🍼 Bedtime feed logged ({mins_since_feed}m ago — do not wake once asleep)")
         elif feed_after_bedtime and bedtime_feed_time_str:
             status_parts.append(f"🍼 Offer bedtime feed at **{bedtime_feed_time_str}** (do not wake once asleep)")
-        elif pre_nap_feed_time_str and not fatigue_override:
+        elif pre_nap_feed_time_str:
             status_parts.append(f"🍼 Offer pre-nap feed at **{pre_nap_feed_time_str}** (before wind-down)")
         elif mins_until_feed is not None and mins_until_feed > 0:
             status_parts.append(f"🍼 Next feed: **{next_feed_str}** (in {mins_until_feed}m)")
@@ -787,7 +794,7 @@ def get_recommendation(
 
     if post_feed_poop_check:
         status_parts.append("💩 **Post-feed poop check now** (change immediately if dirty)")
-    elif not is_final_stretch and mins_until_diaper is not None:
+    elif not is_final_stretch and not fatigue_override and not breather_active and mins_until_diaper is not None:
         if mins_until_diaper > 0:
             status_parts.append(f"🧷 Diaper check in **{mins_until_diaper}m**")
         else:
@@ -1143,13 +1150,15 @@ def render_live_war_room():
         total_day_mins, day_awake_mins, slot_targets, now, is_overnight_hours, sleep_debt_trim
     )
 
+    target_delta = None
     fatigue_override = False
     if not active_sleep and not is_overnight_hours:
         if (ww_fussy_count >= 2 and mins_awake >= 70) or (ww_screech_count >= 1 and mins_awake >= 65) or breather_active:
             fatigue_override = True
             target_ww = max(mins_awake + 5, target_ww - 20)
             if "Sweet Spot" in target_label or "Bedtime" in target_label:
-                target_val = "Now (Early Sleep)"
+                target_val = "Now"
+                target_delta = "Early sleep pivot"
 
     if recent_mood_event is not None and not fatigue_override:
         if recent_mood_event["mood_tag"] in WIRED_TAGS and not is_overnight_hours:
@@ -1159,7 +1168,8 @@ def render_live_war_room():
                 target_val = target_dt.strftime("%I:%M %p").lstrip("0")
         elif recent_mood_event["mood_tag"] == "Cortisol Screech" and mins_awake >= 65 and not active_sleep:
             if "Sweet Spot" in target_label or "Bedtime" in target_label:
-                target_val = "Now (Wind Down)"
+                target_val = "Now"
+                target_delta = "Wind down now"
 
     if last_feed_type == "Night Comfort / Snack":
         hunger_threshold = 45
@@ -1204,6 +1214,8 @@ def render_live_war_room():
             next_feed_str = "Due Now"
         else:
             next_feed_str = next_feed_dt.strftime("%I:%M %p").lstrip("0")
+            if fatigue_override or breather_active:
+                next_feed_delta = "Offer upon waking"
     else:
         next_feed_str = "Log feed"
 
@@ -1256,7 +1268,7 @@ def render_live_war_room():
     else:
         nap_word = "nap" if live_nap_count == 1 else "naps"
         c2.metric("Day Sleep", f"{live_day_sleep_mins}m / 195m", delta=f"{live_nap_count} {nap_word}")
-    c3.metric(target_label, target_val)
+    c3.metric(target_label, target_val, delta=target_delta)
     c4.metric("Next Feed", next_feed_str, delta=next_feed_delta)
 
     st.info(get_recommendation(
