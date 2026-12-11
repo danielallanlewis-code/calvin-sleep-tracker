@@ -421,7 +421,7 @@ def get_recommendation(
     best_bored, pace_label, mins_since_feed, last_feed_type, mins_since_diaper,
     last_nap_rescued, hunger_threshold, learned_diaper_gap, next_feed_str,
     mins_until_feed, mins_until_diaper, feed_after_bedtime, bedtime_feed_time_str,
-    bedtime_feed_done, is_overnight_hours
+    bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str
 ):
     if active_feed:
         f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
@@ -505,13 +505,15 @@ def get_recommendation(
             f"Feed not due until **{next_feed_str}** ({mins_until_feed}m left). Avoid a short comfort latch; rock/pat in pitch darkness back to sleep."
         )
 
-    # --- DAYTIME STATUS FOOTER (BEDTIME-AWARE: SUPPRESSES POST-BEDTIME DIAPER/FEED NOISE) ---
+    # --- DAYTIME STATUS FOOTER (BEDTIME & PRE-NAP COLLISION AWARE) ---
     status_parts = []
     if next_feed_str not in ("Log feed", "Feeding"):
         if bedtime_feed_done:
             status_parts.append(f"🍼 Bedtime feed logged ({mins_since_feed}m ago — do not wake once asleep)")
         elif feed_after_bedtime and bedtime_feed_time_str:
             status_parts.append(f"🍼 Bedtime feed at **{bedtime_feed_time_str}** (do not wake once asleep)")
+        elif pre_nap_feed_time_str:
+            status_parts.append(f"🍼 Pre-nap top-off at **{pre_nap_feed_time_str}** (before wind-down)")
         elif mins_until_feed is not None and mins_until_feed > 0:
             status_parts.append(f"🍼 Next feed: **{next_feed_str}** (in {mins_until_feed}m)")
         else:
@@ -592,11 +594,12 @@ def get_recommendation(
             return f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Too early for a nap ({mins_awake}m awake)—offer a full feed now.{status_tail}"
         if diaper_due:
             return f"🧷 **CHANGE DIAPER NOW ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle):** Change him, then engage with **{best_bored}** ({mins_awake}m / {target_ww}m WW).{status_tail}"
-        return f"🔄 **KEEP AWAKE & ENGAGED ({mins_awake}m / {target_ww}m WW • {pace_label}):** Use **{best_bored}**; wind-down starts in **{target_ww - 10 - mins_awake}m**.{status_tail}"
+        topoff_note = f" Offer pre-nap top-off at **{pre_nap_feed_time_str}** before wind-down." if pre_nap_feed_time_str else ""
+        return f"🔄 **KEEP AWAKE & ENGAGED ({mins_awake}m / {target_ww}m WW • {pace_label}):** Use **{best_bored}**; wind-down starts in **{target_ww - 10 - mins_awake}m**.{topoff_note}{status_tail}"
 
     if 80 <= mins_awake < target_ww - 10:
-        if is_hungry_due:
-            return f"🍼 **FEED HIM NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Feed him now so he enters wind-down in **{target_ww - 10 - mins_awake}m** on a full stomach.{status_tail}"
+        if is_hungry_due or pre_nap_feed_time_str:
+            return f"🍼 **PRE-NAP TOP-OFF NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Offer a quick top-off feed now before dark wind-down in **{target_ww - 10 - mins_awake}m** so hunger doesn't cut this nap short.{status_tail}"
         return f"⚡ **LOWER STIMULATION ({mins_awake}m / {target_ww}m WW{rescue_note}):** Transition to quiet play now. Start dark wind-down in exactly **{target_ww - 10 - mins_awake}m**.{status_tail}"
 
     if target_ww - 10 <= mins_awake <= target_ww + 5:
@@ -819,6 +822,7 @@ def render_live_war_room():
     feed_after_bedtime = False
     bedtime_feed_time_str = None
     bedtime_feed_done = False
+    pre_nap_feed_time_str = None
     next_feed_delta = f"~{hunger_threshold}m cycle"
 
     if active_feed:
@@ -838,6 +842,11 @@ def render_live_war_room():
                 bedtime_feed_time_str = bedtime_feed_dt.strftime("%I:%M %p").lstrip("0")
                 next_feed_str = f"~{bedtime_feed_time_str}"
                 next_feed_delta = "Bedtime top-off (don't wake)"
+        elif not is_overnight_hours and not active_sleep and target_dt and (target_dt - timedelta(minutes=15) <= next_feed_dt <= target_dt + timedelta(minutes=25)):
+            pre_nap_dt = max(now, target_dt - timedelta(minutes=15))
+            pre_nap_feed_time_str = pre_nap_dt.strftime("%I:%M %p").lstrip("0")
+            next_feed_str = f"~{pre_nap_feed_time_str}"
+            next_feed_delta = "Pre-nap top-off (before nap)"
         elif now >= next_feed_dt:
             next_feed_str = "Due Now"
         else:
@@ -889,7 +898,7 @@ def render_live_war_room():
         mins_since_feed, last_feed_type, mins_since_diaper, last_nap_rescued,
         hunger_threshold, learned_diaper_gap, next_feed_str,
         mins_until_feed, mins_until_diaper, feed_after_bedtime, bedtime_feed_time_str,
-        bedtime_feed_done, is_overnight_hours
+        bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str
     ))
     st.caption(f"🧠 {cal_note} • Full feed: ≥{learned_full_mins}m")
 
