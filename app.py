@@ -611,7 +611,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
         learned_day_feed_gap, learned_night_feed_gap, learned_diaper_gap
     )
 
-# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR ---
+# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (7:00 AM WAKE-UP ANCHORED) ---
 def evaluate_day_trajectory(
     active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins,
     last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now,
@@ -636,7 +636,7 @@ def evaluate_day_trajectory(
             cap_time = start_dt + timedelta(minutes=max_cap)
             pace = "3-Nap Pace" if (naps_today_count <= 1 and total_day_mins >= 60) else "4-Nap Bridge"
             return base_ww, "Max Cap", cap_time.strftime("%I:%M %p").lstrip("0"), pace, None
-        return slot_targets["bed"], "Morning Anchor", "6:30–7:30 AM", "Overnight Sleep", None
+        return slot_targets["bed"], "Morning Anchor", "~7:00 AM", "Overnight Sleep", None
 
     if not last_end_dt:
         return base_ww, "Next Target", "Log wake time", "Awaiting Wake", None
@@ -651,7 +651,7 @@ def evaluate_day_trajectory(
         if last_wake and last_wake["sleep_type"] == "Night" and last_sleep_dur <= 45 and now.hour >= 18:
             return 45, "Night Mode", "False Start", "Overnight Wake", None
         if 4 <= now.hour < 6:
-            return 30, "Snooze Goal", "6:15 AM", "Early Rising Zone", None
+            return 30, "Snooze Goal", "Hold till 6:45 AM", "Early Rising Zone", None
         return 60, "Night Mode", "Night Sleep", "Overnight Wake", None
 
     ideal_nap_dt = last_end_dt + timedelta(minutes=base_ww)
@@ -662,15 +662,23 @@ def evaluate_day_trajectory(
 
     if ideal_nap_dt >= cutoff_dt or now >= cutoff_dt or rem_budget < 20 or naps_today_count >= 4:
         bed_ww = slot_targets["bed"]
-        if (0 < last_nap_mins < 35) or last_nap_rescued:
-            bed_ww = max(125, bed_ww - 15)
-        if sleep_debt_trim > 0:
-            bed_ww = max(120, bed_ww - sleep_debt_trim)
+        if naps_today_count >= 4:
+            # Post-bridge catnap: keep at least 140m to build evening sleep pressure toward ~7 AM wake-up
+            bed_ww = max(140, bed_ww)
+        else:
+            if (0 < last_nap_mins < 35) or last_nap_rescued:
+                bed_ww = max(130, bed_ww - 15)
+            if sleep_debt_trim > 0:
+                bed_ww = max(125, bed_ww - sleep_debt_trim)
+
         proj_bed = last_end_dt + timedelta(minutes=bed_ww)
+        # Anchor bedtime between 6:30 PM (recovery) / 6:45 PM (standard) and 8:30 PM to protect ~7:00 AM wake-up
+        earliest_bed = now.replace(hour=18, minute=30 if sleep_debt_trim > 0 else 45, second=0, microsecond=0)
         latest_bed = now.replace(hour=20, minute=30, second=0, microsecond=0)
-        proj_bed = min(latest_bed, proj_bed)
+        proj_bed = max(earliest_bed, min(latest_bed, proj_bed))
+        effective_bed_ww = max(bed_ww, int((proj_bed - last_end_dt).total_seconds() / 60))
         pace_label = f"{naps_today_count}-Nap Day (Final Stretch)"
-        return bed_ww, "Target Bedtime", proj_bed.strftime("%I:%M %p").lstrip("0"), pace_label, proj_bed
+        return effective_bed_ww, "Target Bedtime", proj_bed.strftime("%I:%M %p").lstrip("0"), pace_label, proj_bed
 
     if naps_today_count < 2:
         pace_label = "3-Nap Pace" if (last_nap_mins >= 45 or naps_today_count == 0) else "4-Nap Watch (Short N1)"
@@ -733,7 +741,7 @@ def get_recommendation(
             if asleep_mins <= 45:
                 return f"🌙 **Night Sleep Started ({asleep_mins}m):** Watch the 35–45m mark. If he wakes, soothe in the dark—do not start a feed."
             if 5 <= now.hour < 7:
-                return f"🌅 **Morning Stretch ({hrs_asleep}h asleep):** Hold in the dark until **6:00 AM** minimum; log wake-up at or after 6:00 AM to start Nap 1."
+                return f"🌅 **Morning Stretch ({hrs_asleep}h asleep):** Hold in the dark until **6:45–7:00 AM**; log wake-up at or after 6:30 AM to anchor tomorrow."
             return f"💤 **Night Sleep Active ({hrs_asleep}h / {asleep_mins}m):** Hold steady—do not wake to feed.{night_feed_note}"
 
     is_hungry_due = (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold) and (not feed_recently_refused)
@@ -763,7 +771,7 @@ def get_recommendation(
         if 4 <= now.hour < 6:
             return (
                 f"🌄 **Early Rising Lockout ({now.strftime('%I:%M %p').lstrip('0')}):** "
-                f"Do not start the day yet. Hold, rock, or snooze-feed in total darkness until **6:15 AM**."
+                f"Do not start the day yet. Hold, rock, or snooze-feed in total darkness until **6:45 AM** to protect a 7:00 AM rhythm."
             )
         if is_hungry_due:
             return (
@@ -870,7 +878,7 @@ def get_recommendation(
     if is_final_stretch:
         if mins_awake < target_ww - 15:
             feed_cmd = f" Offer a feed now ({mins_since_feed}m / {hunger_threshold}m cycle)." if is_hungry_due else ""
-            return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW):** Start bath/wind-down in **{target_ww - 15 - mins_awake}m**.{feed_cmd}{status_tail}"
+            return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW):** Start bath/wind-down in **{target_ww - 15 - mins_awake}m** (anchored for ~7:00 AM wake-up).{feed_cmd}{status_tail}"
         needs_bed_diaper = (mins_since_diaper is not None) and (mins_since_diaper >= 45)
         diaper_cmd = " put on a fresh overnight diaper," if needs_bed_diaper else ""
         feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " offer a bedtime feed,"
@@ -880,7 +888,7 @@ def get_recommendation(
         if is_hungry_due:
             return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Offer a feed now before starting his 4th bridge catnap wind-down in **{max(0, target_ww - 10 - mins_awake)}m**.{status_tail}"
         if mins_awake < target_ww - 10:
-            return f"🌉 **4-NAP BRIDGE MODE ({mins_awake}m / {target_ww}m WW):** Start a quick 20–25m bridge catnap wind-down in **{target_ww - 10 - mins_awake}m** so he makes it to bedtime without melting down.{status_tail}"
+            return f"🌉 **4-NAP BRIDGE MODE ({mins_awake}m / {target_ww}m WW):** Start a quick 20–25m bridge catnap wind-down in **{target_ww - 10 - mins_awake}m** so he makes it to a 6:30–7:00 PM bedtime.{status_tail}"
         diaper_cmd = " Change diaper first, then put" if diaper_due else " Put"
         return f"🎯 **START BRIDGE CATNAP NOW ({mins_awake}m awake):**{diaper_cmd} him down now and cap this 4th nap at **25 mins** to protect bedtime.{status_tail}"
 
