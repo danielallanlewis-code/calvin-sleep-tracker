@@ -634,7 +634,7 @@ def evaluate_day_trajectory(
             else:
                 max_cap = min(90, max(20, 195 - total_day_mins))
             cap_time = start_dt + timedelta(minutes=max_cap)
-            pace = "3-Nap Pace" if (naps_today_count <= 2 and total_day_mins >= 60) else "4-Nap Bridge"
+            pace = "3-Nap Pace" if (naps_today_count <= 1 and total_day_mins >= 60) else "4-Nap Bridge"
             return base_ww, "Max Cap", cap_time.strftime("%I:%M %p").lstrip("0"), pace, None
         return slot_targets["bed"], "Morning Anchor", "6:30–7:30 AM", "Overnight Sleep", None
 
