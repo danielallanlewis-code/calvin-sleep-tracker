@@ -32,8 +32,10 @@ st.markdown(
 
 STANDARD_ACTIONS = [
     "Outside / Fresh Air Reset",
-    "Dark Room / Fan Wind-Down",
     "New Room / Toy Switch",
+    "Dark Room / Fan Wind-Down",
+    "Crib Pause / Parent Breather (3–5m)",
+    "Feed Offered / Refused",
     "Early Wind-Down / Bedtime Reading",
     "Carrier / Motion Rocking",
     "Feed / Top-Off",
@@ -681,7 +683,8 @@ def get_recommendation(
     last_nap_rescued, hunger_threshold, learned_diaper_gap, next_feed_str,
     mins_until_feed, mins_until_diaper, feed_after_bedtime, bedtime_feed_time_str,
     bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
-    ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check
+    ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check,
+    feed_recently_refused, breather_active
 ):
     if active_feed:
         f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
@@ -727,7 +730,7 @@ def get_recommendation(
                 return f"🌅 **Morning Stretch ({hrs_asleep}h asleep):** Hold in the dark until **6:00 AM** minimum; log wake-up at or after 6:00 AM to start Nap 1."
             return f"💤 **Night Sleep Active ({hrs_asleep}h / {asleep_mins}m):** Hold steady—do not wake to feed.{night_feed_note}"
 
-    is_hungry_due = (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold)
+    is_hungry_due = (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold) and (not feed_recently_refused)
     diaper_due_threshold = int(learned_diaper_gap * 0.85)
     diaper_fuss_threshold = int(learned_diaper_gap * 0.70)
     diaper_due = (mins_since_diaper is not None) and (mins_since_diaper >= diaper_due_threshold)
@@ -769,11 +772,13 @@ def get_recommendation(
     # --- DAYTIME STATUS FOOTER (POST-FEED POOP CHECK & BEDTIME AWARE) ---
     status_parts = []
     if next_feed_str not in ("Log feed", "Feeding"):
-        if bedtime_feed_done:
+        if feed_recently_refused:
+            status_parts.append("🍼 Feed refused recently (offer upon waking)")
+        elif bedtime_feed_done:
             status_parts.append(f"🍼 Bedtime feed logged ({mins_since_feed}m ago — do not wake once asleep)")
         elif feed_after_bedtime and bedtime_feed_time_str:
             status_parts.append(f"🍼 Offer bedtime feed at **{bedtime_feed_time_str}** (do not wake once asleep)")
-        elif pre_nap_feed_time_str:
+        elif pre_nap_feed_time_str and not fatigue_override:
             status_parts.append(f"🍼 Offer pre-nap feed at **{pre_nap_feed_time_str}** (before wind-down)")
         elif mins_until_feed is not None and mins_until_feed > 0:
             status_parts.append(f"🍼 Next feed: **{next_feed_str}** (in {mins_until_feed}m)")
@@ -789,10 +794,24 @@ def get_recommendation(
             status_parts.append("🧷 Diaper check: **Due Now**")
     status_tail = f" | {' • '.join(status_parts)}" if status_parts else ""
 
+    # --- PARENT BREATHER / CRIB PAUSE ACTIVE ---
+    if breather_active:
+        sleep_target_word = "bedtime wind-down" if is_final_stretch else "nap wind-down"
+        return (
+            f"⏸️ **PARENT BREATHER ACTIVE ({mins_awake}m awake):** Take 3–5 minutes to catch your breath while Calvin is safe in his crib. "
+            f"Right after, go straight into **{sleep_target_word}** in the dark—do not restart daytime play.{status_tail}"
+        )
+
     # --- CUMULATIVE FATIGUE OVERRIDE (MULTIPLE FUSSY RESETS OR SCREECH IN SAME WW) ---
     if fatigue_override:
         sleep_target_word = "early bedtime routine" if is_final_stretch else "early nap wind-down"
-        feed_note = " Offer a feed first if he wants it before going down." if (is_hungry_due or (mins_since_feed and mins_since_feed >= int(hunger_threshold * 0.75))) else ""
+        if feed_recently_refused:
+            feed_note = " Skip feeding for now (already refused) and settle him straight into sleep."
+        elif is_hungry_due or (mins_since_feed and mins_since_feed >= int(hunger_threshold * 0.75)):
+            feed_note = " Offer a feed first if he wants it—if he refuses, go straight to sleep."
+        else:
+            feed_note = ""
+
         if ww_screech_count >= 1:
             return (
                 f"🧯 **EARLY SLEEP PIVOT — CORTISOL SCREECH ({mins_awake}m awake):** "
@@ -828,9 +847,9 @@ def get_recommendation(
                 return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Hunger may be driving this fuss—offer a feed before continuing the wake window.{status_tail}"
             if mins_since_diaper and mins_since_diaper >= diaper_fuss_threshold:
                 return f"🧷 **CHANGE DIAPER & RESET ({mins_awake}m / {target_ww}m WW):** Change his diaper ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle), then continue **{best_bored}** until **{target_ww - 10}m** awake.{status_tail}"
-            if m_act in {"Feed / Top-Off", "Diaper Change"}:
+            if m_act in {"Feed / Top-Off", "Diaper Change", "Feed Offered / Refused"}:
                 return (
-                    f"🔄 **RESET COMPLETE ({m_act}) — HOLD UNTIL {target_ww - 10}M AWAKE ({mins_awake}m / {target_ww}m WW):** "
+                    f"🔄 **RESET LOGGED ({m_act}) — HOLD UNTIL {target_ww - 10}M AWAKE ({mins_awake}m / {target_ww}m WW):** "
                     f"Keep him calmly engaged with **{best_bored}** until wind-down.{status_tail}"
                 )
             if m_act in ACTIVE_RESET_ACTIONS:
@@ -846,7 +865,7 @@ def get_recommendation(
             return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW):** Start bath/wind-down in **{target_ww - 15 - mins_awake}m**.{feed_cmd}{status_tail}"
         needs_bed_diaper = (mins_since_diaper is not None) and (mins_since_diaper >= 45)
         diaper_cmd = " put on a fresh overnight diaper," if needs_bed_diaper else ""
-        feed_routine_cmd = "" if bedtime_feed_done else " offer a bedtime feed,"
+        feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " offer a bedtime feed,"
         return f"🛏️ **START BEDTIME ROUTINE NOW ({mins_awake}m awake):** Finish bath,{diaper_cmd}{feed_routine_cmd} and move into dark wind-down now (do not wake once asleep).{status_tail}"
 
     if "Catnap Bridge" in pace_label:
@@ -870,11 +889,11 @@ def get_recommendation(
             return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Too early for a nap ({mins_awake}m awake)—offer a feed now and let him take what he wants.{status_tail}"
         if diaper_due:
             return f"🧷 **CHANGE DIAPER NOW ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle):** Change him, then engage with **{best_bored}** ({mins_awake}m / {target_ww}m WW).{status_tail}"
-        topoff_note = f" Offer a pre-nap feed around **{pre_nap_feed_time_str}** before wind-down." if pre_nap_feed_time_str else ""
+        topoff_note = f" Offer a pre-nap feed around **{pre_nap_feed_time_str}** before wind-down." if (pre_nap_feed_time_str and not feed_recently_refused) else ""
         return f"🔄 **KEEP AWAKE & ENGAGED ({mins_awake}m / {target_ww}m WW • {pace_label}):** Use **{best_bored}**; wind-down starts in **{target_ww - 10 - mins_awake}m**.{topoff_note}{status_tail}"
 
     if 80 <= mins_awake < target_ww - 10:
-        if is_hungry_due or pre_nap_feed_time_str:
+        if (is_hungry_due or pre_nap_feed_time_str) and not feed_recently_refused:
             return f"🍼 **OFFER PRE-NAP FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Offer a feed now before dark wind-down in **{target_ww - 10 - mins_awake}m** so hunger doesn't cut this nap short.{status_tail}"
         return f"⚡ **LOWER STIMULATION ({mins_awake}m / {target_ww}m WW{rescue_note}):** Transition to quiet play now. Start dark wind-down in exactly **{target_ww - 10 - mins_awake}m**.{status_tail}"
 
@@ -1086,12 +1105,30 @@ def render_live_war_room():
     recent_mood_event = None
     ww_fussy_count = 0
     ww_screech_count = 0
+    feed_recently_refused = False
+    breather_active = False
+
     if not active_sleep and last_end_dt and not hist_mood_df.empty:
         all_ww_moods = hist_mood_df[hist_mood_df["ts_dt"] >= last_end_dt]
         if not all_ww_moods.empty:
             ww_fussy_count = int((all_ww_moods["mood_tag"] == "Fussy / Bored").sum())
             ww_screech_count = int((all_ww_moods["mood_tag"] == "Cortisol Screech").sum())
             recent_mood_event = all_ww_moods.iloc[0]
+
+            refused_rows = all_ww_moods[
+                (all_ww_moods["action_taken"].fillna("").str.strip() == "Feed Offered / Refused")
+                & (all_ww_moods["ts_dt"] >= now - timedelta(minutes=45))
+            ]
+            if not refused_rows.empty:
+                if last_feed_end_dt is None or refused_rows.iloc[0]["ts_dt"] > last_feed_end_dt:
+                    feed_recently_refused = True
+
+            breather_rows = all_ww_moods[
+                (all_ww_moods["action_taken"].fillna("").str.strip() == "Crib Pause / Parent Breather (3–5m)")
+                & (all_ww_moods["ts_dt"] >= now - timedelta(minutes=10))
+            ]
+            if not breather_rows.empty:
+                breather_active = True
 
     (
         slot_targets, cal_note, best_calm_act, best_bored_act,
@@ -1108,7 +1145,7 @@ def render_live_war_room():
 
     fatigue_override = False
     if not active_sleep and not is_overnight_hours:
-        if (ww_fussy_count >= 2 and mins_awake >= 70) or (ww_screech_count >= 1 and mins_awake >= 65):
+        if (ww_fussy_count >= 2 and mins_awake >= 70) or (ww_screech_count >= 1 and mins_awake >= 65) or breather_active:
             fatigue_override = True
             target_ww = max(mins_awake + 5, target_ww - 20)
             if "Sweet Spot" in target_label or "Bedtime" in target_label:
@@ -1140,6 +1177,9 @@ def render_live_war_room():
 
     if active_feed:
         next_feed_str = "Feeding"
+    elif feed_recently_refused:
+        next_feed_str = "Upon Waking"
+        next_feed_delta = "Feed refused recently"
     elif last_feed_end_dt:
         next_feed_dt = last_feed_end_dt + timedelta(minutes=hunger_threshold)
         mins_until_feed = max(0, int(round((next_feed_dt - now).total_seconds() / 60)))
@@ -1155,7 +1195,7 @@ def render_live_war_room():
                 bedtime_feed_time_str = bedtime_feed_dt.strftime("%I:%M %p").lstrip("0")
                 next_feed_str = f"~{bedtime_feed_time_str}"
                 next_feed_delta = "Offer bedtime feed (don't wake)"
-        elif not is_overnight_hours and not active_sleep and target_dt and (target_dt - timedelta(minutes=15) <= next_feed_dt <= target_dt + timedelta(minutes=25)):
+        elif not fatigue_override and not is_overnight_hours and not active_sleep and target_dt and (target_dt - timedelta(minutes=15) <= next_feed_dt <= target_dt + timedelta(minutes=25)):
             pre_nap_dt = max(now, target_dt - timedelta(minutes=15))
             pre_nap_feed_time_str = pre_nap_dt.strftime("%I:%M %p").lstrip("0")
             next_feed_str = f"~{pre_nap_feed_time_str}"
@@ -1226,7 +1266,8 @@ def render_live_war_room():
         hunger_threshold, learned_diaper_gap, next_feed_str,
         mins_until_feed, mins_until_diaper, feed_after_bedtime, bedtime_feed_time_str,
         bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
-        ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check
+        ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check,
+        feed_recently_refused, breather_active
     ))
     debt_tag = " • Short-night -10m WW trim" if sleep_debt_trim > 0 else ""
     st.caption(f"🧠 {cal_note} • Full feed: ≥{learned_full_mins}m{debt_tag}")
