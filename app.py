@@ -39,12 +39,12 @@ DIAPER_TYPES = [
 ]
 
 WIRED_TAGS = {"Wired / Fighting Sleep", "Crib Dance / Wired", "Night Party (Awake)"}
-BOREDOM_ACTIONS = {
+DAYTIME_BOREDOM_ACTIONS = {
     "New Room / Toy Switch",
     "Outside / Fresh Air Reset",
-    "Carrier / Motion Rocking",
-    "Early Wind-Down / Bedtime Reading"
+    "Carrier / Motion Rocking"
 }
+ACTIVE_RESET_ACTIONS = DAYTIME_BOREDOM_ACTIONS | {"Early Wind-Down / Bedtime Reading"}
 
 def normalize_action(act_str):
     if not act_str:
@@ -555,10 +555,11 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
                 if not best_calm_row.empty:
                     best_calm_action = best_calm_row.iloc[0]["Action"]
 
+            # Strictly restrict daytime boredom engagement to non-bedtime play resets
             bored_df = pd.DataFrame(action_stats).sort_values(by=["_calm_score", "Uses"], ascending=False)
             bored_candidates = [
                 a for a in valid_m[valid_m["mood_tag"] == "Fussy / Bored"]["norm_action"].tolist()
-                if a in BOREDOM_ACTIONS
+                if a in DAYTIME_BOREDOM_ACTIONS
             ]
             if bored_candidates:
                 best_bored_row = bored_df[bored_df["Action"].isin(bored_candidates)]
@@ -808,7 +809,7 @@ def get_recommendation(
                     f"🔄 **RESET COMPLETE ({m_act}) — HOLD UNTIL {target_ww - 10}M AWAKE ({mins_awake}m / {target_ww}m WW):** "
                     f"Keep him calmly engaged with **{best_bored}** until wind-down.{status_tail}"
                 )
-            if m_act in BOREDOM_ACTIONS:
+            if m_act in ACTIVE_RESET_ACTIONS:
                 backup_act = "Early Wind-Down / Bedtime Reading" if is_final_stretch else ("Outside / Fresh Air Reset" if m_act != "Outside / Fresh Air Reset" else "New Room / Toy Switch")
                 return (
                     f"🔄 **HOLD ON {m_act.upper()} ({mins_awake}m / {target_ww}m WW):** "
@@ -918,7 +919,6 @@ def render_live_war_room():
             first_wake_dt = night_wakes.iloc[0]["end_dt"]
             morning_wake_str = first_wake_dt.strftime("%I:%M %p").lstrip("0")
 
-        # Measure last night's sleep total (excluding 1-tap morning wake anchor notes)
         prev_night_cutoff = today_start - timedelta(hours=12)
         prev_night_sleeps = hist_sleep_df[
             (hist_sleep_df["sleep_type"] == "Night")
@@ -1046,7 +1046,6 @@ def render_live_war_room():
             elapsed_night = int((now - tonight_first_start_dt).total_seconds() / 60)
             night_awake_mins = max(0, elapsed_night - live_night_sleep_mins)
 
-    # Track ALL moods within the current wake window (not just the latest 1)
     recent_mood_event = None
     ww_fussy_count = 0
     ww_screech_count = 0
@@ -1063,7 +1062,6 @@ def render_live_war_room():
         learned_day_feed_gap, learned_night_feed_gap, learned_diaper_gap
     ) = analyze_intelligence(hist_sleep_df, hist_mood_df, hist_feed_df, hist_diaper_df)
 
-    # Trim daytime WWs by 10m if last night's logged sleep was < 9.5h (570m)
     sleep_debt_trim = 10 if (last_night_total_mins is not None and 240 <= last_night_total_mins < 570) else 0
 
     target_ww, target_label, target_val, pace_label, target_dt = evaluate_day_trajectory(
@@ -1071,7 +1069,6 @@ def render_live_war_room():
         total_day_mins, day_awake_mins, slot_targets, now, is_overnight_hours, sleep_debt_trim
     )
 
-    # Cumulative fatigue override: 2+ fussy resets past 70m awake OR 1+ cortisol screech past 65m awake
     fatigue_override = False
     if not active_sleep and not is_overnight_hours:
         if (ww_fussy_count >= 2 and mins_awake >= 70) or (ww_screech_count >= 1 and mins_awake >= 65):
