@@ -100,7 +100,6 @@ def send_ntfy_alert(title, message, priority="default", tags="baby_bottle", dedu
     registry = get_sent_push_registry()
     now_ts = datetime.now(TZ).timestamp()
     if dedup_key:
-        # Prune entries older than 6 hours
         stale_keys = [k for k, ts in registry.items() if now_ts - ts > 21600]
         for k in stale_keys:
             del registry[k]
@@ -1104,11 +1103,13 @@ def get_recommendation(
 
     return f"🚨 **OVERTIRED — SETTLE IMMEDIATELY ({mins_awake}m awake):** Past {target_ww}m window. Use **{best_calm}** or motion rocking right now.{status_tail}"
 
-# --- EVALUATE & FIRE PUSH NOTIFICATIONS (NTFY) ---
+# --- EVALUATE & FIRE PROACTIVE HEADS-UP & CRITICAL PUSH NOTIFICATIONS (NTFY) ---
 def evaluate_and_send_pushes(
     active_sleep, active_feed, last_end_dt, mins_awake, target_ww, target_label, target_val,
     total_day_mins, naps_today_count, pace_label, is_overnight_hours,
-    mins_since_feed, hunger_threshold, mins_since_diaper, learned_diaper_gap,
+    mins_since_feed, hunger_threshold, mins_until_feed, mins_since_diaper,
+    learned_diaper_gap, mins_until_diaper, pre_nap_feed_time_str,
+    bedtime_feed_time_str, bedtime_feed_done, post_feed_poop_check,
     fatigue_override, ww_screech_count, feed_recently_refused, breather_active, now
 ):
     if not st.secrets.get("NTFY_TOPIC", "").strip():
@@ -1120,11 +1121,12 @@ def evaluate_and_send_pushes(
         else (last_end_dt.strftime("%Y%m%d_%H%M") if last_end_dt else now.strftime("%Y%m%d_%H"))
     )
 
-    # 1. Active Nap Cap Alerts
+    # 1. Active Nap Alerts (Rescue Window + Nap Caps)
     if active_sleep and active_sleep.get("sleep_type") == "Nap":
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         asleep_mins = max(0, int((now - start_dt).total_seconds() / 60))
         current_nap_num = naps_today_count + 1
+
         if current_nap_num >= 4 and asleep_mins >= 25:
             send_ntfy_alert(
                 "Wake Calvin Now (25m Bridge Cap)",
@@ -1149,8 +1151,19 @@ def evaluate_and_send_pushes(
                 tags="alarm_clock",
                 dedup_key=f"cap_day_{anchor_key}"
             )
+        elif 19 <= asleep_mins <= 24:
+            should_rescue = (current_nap_num <= 2) and (total_day_mins < 130) and (now.hour < 15 or (now.hour == 15 and now.minute < 30))
+            if should_rescue:
+                send_ntfy_alert(
+                    f"Nap #{current_nap_num} Cycle Transition (~{asleep_mins}m)",
+                    "Watch the monitor: if Calvin stirs, pause 5m then rescue/rock up to 15m to lock in a 3-nap day.",
+                    priority="high",
+                    tags="eyes",
+                    dedup_key=f"rescue_watch_{anchor_key}"
+                )
         return
 
+    # Suppress routine alerts while asleep, feeding, or overnight
     if active_sleep or active_feed or is_overnight_hours:
         return
 
@@ -1174,10 +1187,19 @@ def evaluate_and_send_pushes(
             )
         return
 
-    # 3. Wind-Down & Bedtime Routine Window Alerts
+    # 3. Sleep & Bedtime Heads-Ups + Put-Down Windows
     is_final_stretch = ("Final Stretch" in pace_label)
     if is_final_stretch:
-        if target_ww - 15 <= mins_awake <= target_ww - 5:
+        mins_to_bed_routine = (target_ww - 15) - mins_awake
+        if 12 <= mins_to_bed_routine <= 17:
+            send_ntfy_alert(
+                f"Bedtime Routine in ~15m (Target: {target_val})",
+                f"Wrap up evening play—bath, feed, and wind-down start in ~{mins_to_bed_routine}m.",
+                priority="default",
+                tags="crescent_moon",
+                dedup_key=f"bed_headsup_{anchor_key}"
+            )
+        elif -3 <= mins_to_bed_routine <= 3:
             send_ntfy_alert(
                 "Start Bedtime Routine Now",
                 f"Calvin is at {mins_awake}m awake. Start bath/feed/wind-down now for your ~{target_val} bedtime.",
@@ -1186,10 +1208,11 @@ def evaluate_and_send_pushes(
                 dedup_key=f"bed_routine_{anchor_key}"
             )
     else:
-        if target_ww - 12 <= mins_awake <= target_ww - 7:
+        mins_to_winddown = (target_ww - 10) - mins_awake
+        if 10 <= mins_to_winddown <= 15:
             send_ntfy_alert(
-                f"Wind-Down Soon ({target_label}: {target_val})",
-                f"Calvin is at {mins_awake}m awake. Start your 10-min dark room wind-down in ~{max(0, target_ww - 10 - mins_awake)}m.",
+                f"Wind-Down in ~{mins_to_winddown}m ({target_label}: {target_val})",
+                f"Calvin is at {mins_awake}m awake. Start lowering stimulation soon for your 10-min dark routine.",
                 priority="default",
                 tags="sleeping",
                 dedup_key=f"winddown_soon_{anchor_key}"
@@ -1203,27 +1226,60 @@ def evaluate_and_send_pushes(
                 dedup_key=f"putdown_now_{anchor_key}"
             )
 
-    # 4. Feed & Diaper Due Alerts
-    if (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold) and (not feed_recently_refused):
-        feed_bucket = (mins_since_feed // 60)
-        send_ntfy_alert(
-            "Feed Due Now",
-            f"It's been {mins_since_feed}m since Calvin's last feed (~{hunger_threshold}m cycle).",
-            priority="default",
-            tags="baby_bottle",
-            dedup_key=f"feed_due_{anchor_key}_{feed_bucket}"
-        )
+    # 4. Feed Heads-Up (15m Before Due / Pre-Nap / Bedtime Feed) & Feed Due
+    if not feed_recently_refused and not bedtime_feed_done:
+        if pre_nap_feed_time_str and (target_ww - 25 <= mins_awake <= target_ww - 15):
+            send_ntfy_alert(
+                "Pre-Nap Feed Window Now",
+                f"Offer a feed now (~{pre_nap_feed_time_str}) before wind-down so hunger doesn't cut his nap short.",
+                priority="default",
+                tags="baby_bottle",
+                dedup_key=f"prenap_feed_{anchor_key}"
+            )
+        elif bedtime_feed_time_str and is_final_stretch and (target_ww - 20 <= mins_awake <= target_ww - 12):
+            send_ntfy_alert(
+                "Bedtime Feed Window Now",
+                f"Offer bedtime feed now (~{bedtime_feed_time_str}) as part of wind-down (do not wake once asleep).",
+                priority="default",
+                tags="baby_bottle",
+                dedup_key=f"bed_feed_{anchor_key}"
+            )
+        elif mins_until_feed is not None and 12 <= mins_until_feed <= 17:
+            send_ntfy_alert(
+                f"Feed Coming Up in ~{mins_until_feed}m",
+                f"Calvin is at {mins_since_feed}m since his last feed (~{hunger_threshold}m cycle).",
+                priority="default",
+                tags="baby_bottle",
+                dedup_key=f"feed_headsup_{anchor_key}"
+            )
+        elif (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold):
+            feed_bucket = (mins_since_feed // 60)
+            send_ntfy_alert(
+                "Feed Due Now",
+                f"It's been {mins_since_feed}m since Calvin's last feed (~{hunger_threshold}m cycle).",
+                priority="default",
+                tags="baby_bottle",
+                dedup_key=f"feed_due_{anchor_key}_{feed_bucket}"
+            )
 
-    diaper_due_threshold = int(learned_diaper_gap * 0.85)
-    if (mins_since_diaper is not None) and (mins_since_diaper >= diaper_due_threshold):
-        diaper_bucket = (mins_since_diaper // 60)
+    # 5. Diaper Heads-Up (15m Before Check) & Post-Feed Poop Check
+    if post_feed_poop_check:
         send_ntfy_alert(
-            "Diaper Check Due",
-            f"It's been {mins_since_diaper}m since Calvin's last diaper change (~{learned_diaper_gap}m cycle).",
-            priority="low",
+            "Post-Feed Poop Check",
+            "Check Calvin's diaper right after his feed and change immediately if dirty.",
+            priority="default",
             tags="droplet",
-            dedup_key=f"diaper_due_{anchor_key}_{diaper_bucket}"
+            dedup_key=f"poop_check_{anchor_key}_{mins_since_feed or 0 // 30}"
         )
+    elif not is_final_stretch and mins_until_diaper is not None:
+        if 12 <= mins_until_diaper <= 17:
+            send_ntfy_alert(
+                f"Diaper Check in ~{mins_until_diaper}m",
+                f"Calvin is at {mins_since_diaper}m since his last change (~{learned_diaper_gap}m cycle).",
+                priority="default",
+                tags="droplet",
+                dedup_key=f"diaper_headsup_{anchor_key}"
+            )
 
 # --- LIVE AUTO-REFRESHING DASHBOARD FRAGMENT (60s TICK) ---
 @st.fragment(run_every=60)
@@ -1542,7 +1598,9 @@ def render_live_war_room():
     evaluate_and_send_pushes(
         active_sleep, active_feed, last_end_dt, mins_awake, target_ww, target_label, target_val,
         total_day_mins, naps_today_count, pace_label, is_overnight_hours,
-        mins_since_feed, hunger_threshold, mins_since_diaper, learned_diaper_gap,
+        mins_since_feed, hunger_threshold, mins_until_feed, mins_since_diaper,
+        learned_diaper_gap, mins_until_diaper, pre_nap_feed_time_str,
+        bedtime_feed_time_str, bedtime_feed_done, post_feed_poop_check,
         fatigue_override, ww_screech_count, feed_recently_refused, breather_active, now
     )
 
