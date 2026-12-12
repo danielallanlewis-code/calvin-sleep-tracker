@@ -380,10 +380,9 @@ def build_morning_overnight_debrief(
     slot_targets, sleep_debt_trim, best_calm_act, best_bored_act,
     learned_day_feed_gap, learned_diaper_gap, morning_wake_str
 ):
-    # Anchor to the most recent 7:00 AM (or today's 7:00 AM if before 7:00 AM)
     anchor_7am = now.replace(hour=7, minute=0, second=0, microsecond=0)
-    night_start = anchor_7am - timedelta(hours=12)  # 7:00 PM previous evening
-    night_end = anchor_7am                          # 7:00 AM this morning
+    night_start = anchor_7am - timedelta(hours=12)
+    night_end = anchor_7am
 
     n_total_mins = 0
     n_longest_mins = 0
@@ -394,7 +393,6 @@ def build_morning_overnight_debrief(
     n_segs_list = []
 
     if not sleep_df.empty:
-        # Clip sleep segments overlapping 7:00 PM – 7:00 AM (excluding synthetic morning wake anchors)
         overlap_s = sleep_df[
             (sleep_df["end_dt"] > night_start)
             & (sleep_df["start_dt"] < night_end)
@@ -498,17 +496,15 @@ def build_evening_daytime_debrief(
     slot_targets, sleep_debt_trim, best_calm_act,
     learned_day_feed_gap, learned_night_feed_gap, target_val, pace_label
 ):
-    # Anchor to the active or most recent 7:00 AM – 7:00 PM daytime block
     day_start = now.replace(hour=7, minute=0, second=0, microsecond=0)
     if now.hour < 7:
         day_start -= timedelta(days=1)
-    day_end = day_start + timedelta(hours=12)  # 7:00 PM
+    day_end = day_start + timedelta(hours=12)
 
     d_nap_count = 0
     d_nap_mins = 0
     d_rescued_cnt = 0
     d_longest_nap = 0
-    d_short_naps = 0
 
     if not sleep_df.empty:
         d_naps = sleep_df[
@@ -524,8 +520,6 @@ def build_evening_daytime_debrief(
                 d_nap_count += 1
                 d_nap_mins += dur_c
                 d_longest_nap = max(d_longest_nap, dur_c)
-                if dur_c < 35:
-                    d_short_naps += 1
                 if bool(r.get("rescued", False)):
                     d_rescued_cnt += 1
 
@@ -563,15 +557,21 @@ def build_evening_daytime_debrief(
 
     d_fussy_cnt = 0
     d_screech_cnt = 0
+    d_aborted_cnt = 0
     if not mood_df.empty:
         d_moods = mood_df[(mood_df["ts_dt"] >= day_start) & (mood_df["ts_dt"] < day_end)]
         if not d_moods.empty:
             d_fussy_cnt = int((d_moods["mood_tag"] == "Fussy / Bored").sum())
             d_screech_cnt = int((d_moods["mood_tag"] == "Cortisol Screech").sum())
+            d_aborted_cnt = int((d_moods["action_taken"].fillna("").str.strip() == "Aborted Crib (5m Reset)").sum())
 
     tonight_plan = []
     bed_display = target_val if ("Final Stretch" in pace_label or "Bedtime" in pace_label) else ("6:30 PM – 7:00 PM" if sleep_debt_trim > 0 else "6:45 PM – 7:15 PM")
-    if d_nap_mins < 120 or d_screech_cnt >= 1:
+    if d_aborted_cnt >= 1 and d_nap_count == 3:
+        tonight_plan.append(
+            f"**3-Nap Early Bedtime Pivot Active ({d_aborted_cnt}x Aborted Crib):** Skipping Nap #4 today—aim for an early bedtime around **{bed_display}** with calm, dark wind-down (**{best_calm_act}**) to prevent overtiredness."
+        )
+    elif d_nap_mins < 120 or d_screech_cnt >= 1:
         tonight_plan.append(
             f"**High Sleep Pressure Tonight ({fmt_hm(d_nap_mins)} day sleep / {d_screech_cnt} screeches):** Aim for the front of the bedtime window (**{bed_display}**) and keep pre-bed wind-down dark and low-stimulation (**{best_calm_act}**)."
         )
@@ -581,7 +581,7 @@ def build_evening_daytime_debrief(
         )
     else:
         tonight_plan.append(
-            f"**Balanced Daytime Load ({fmt_hm(d_nap_mins)} across {d_nap_count} naps):** Target bedtime around **{bed_display}** (full **{slot_targets['bed']}m** final wake window toward a ~7:00 AM wake-up)."
+            f"**Balanced Daytime Load ({fmt_hm(d_nap_mins)} across {d_nap_count} naps):** Target bedtime around **{bed_display}** (final wake window toward a ~7:00 AM wake-up)."
         )
 
     tonight_plan.append(
@@ -601,6 +601,7 @@ def build_evening_daytime_debrief(
         "d_diaper_str": d_diaper_str,
         "d_fussy_cnt": d_fussy_cnt,
         "d_screech_cnt": d_screech_cnt,
+        "d_aborted_cnt": d_aborted_cnt,
         "tonight_plan": tonight_plan
     }
 
@@ -692,6 +693,10 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
     overtired_times = []
     meltdown_awakes = []
     screech_times = []
+    aborted_7d_count = 0
+    late_aborted_7d_count = 0
+    natural_3nap_days_7d = 0
+
     if not mood_df.empty:
         overtired_df = mood_df[mood_df["mood_tag"].isin({"Cortisol Screech"} | WIRED_TAGS)]
         overtired_times = overtired_df["ts_dt"].tolist()
@@ -699,6 +704,11 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
         if not screech_df.empty:
             meltdown_awakes = screech_df["mins_awake"].tolist()
         screech_times = mood_df[mood_df["mood_tag"] == "Cortisol Screech"]["ts_dt"].tolist()
+
+        aborted_df = mood_df[mood_df["action_taken"].fillna("").str.strip() == "Aborted Crib (5m Reset)"]
+        aborted_7d_count = len(aborted_df)
+        if not aborted_df.empty:
+            late_aborted_7d_count = int((aborted_df["ts_dt"].dt.hour >= 15).sum())
 
     updated_sleep = False
     if not sleep_df.empty and len(sleep_df) >= 2:
@@ -733,6 +743,8 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
             day_naps = day_grp[day_grp["sleep_type"] == "Nap"]
             day_nights = day_grp[day_grp["sleep_type"] == "Night"]
             if not day_nights.empty:
+                if len(day_naps) == 3:
+                    natural_3nap_days_7d += 1
                 first_night = day_nights.iloc[0]
                 day_total = int(day_naps["dur"].sum()) if not day_naps.empty else 0
                 last_ww = None
@@ -873,17 +885,24 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df):
         f"{feed_tag} • {diaper_tag}"
     )
 
+    transition_metrics = {
+        "aborted_7d": aborted_7d_count,
+        "late_aborted_7d": late_aborted_7d_count,
+        "days_3nap_7d": natural_3nap_days_7d
+    }
+
     return (
         slot_targets, calibration_note, best_calm_action, best_boredom_action,
         action_stats, overnight_insights, cross_correlations,
-        learned_day_feed_gap, learned_night_feed_gap, learned_diaper_gap
+        learned_day_feed_gap, learned_night_feed_gap, learned_diaper_gap,
+        transition_metrics
     )
 
-# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (7:00 AM WAKE-UP ANCHORED) ---
+# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (3-NAP & 4-NAP ADAPTIVE) ---
 def evaluate_day_trajectory(
     active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins,
     last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now,
-    is_overnight_hours, sleep_debt_trim=0
+    is_overnight_hours, sleep_debt_trim=0, aborted_late_nap_today=False
 ):
     next_nap_num = naps_today_count + 1
     bucket = 1 if next_nap_num == 1 else (2 if next_nap_num == 2 else 3)
@@ -902,7 +921,12 @@ def evaluate_day_trajectory(
             else:
                 max_cap = min(90, max(20, 195 - total_day_mins))
             cap_time = start_dt + timedelta(minutes=max_cap)
-            pace = "3-Nap Pace" if (naps_today_count <= 1 and total_day_mins >= 60) else "4-Nap Bridge"
+            if naps_today_count <= 1 and total_day_mins >= 60:
+                pace = "3-Nap Pace"
+            elif naps_today_count == 2:
+                pace = "3-Nap Target (up to 90m)"
+            else:
+                pace = "4-Nap Bridge"
             return base_ww, "Max Cap", cap_time.strftime("%I:%M %p").lstrip("0"), pace, None
         return slot_targets["bed"], "Morning Anchor", "~7:00 AM", "Overnight Sleep", None
 
@@ -925,13 +949,36 @@ def evaluate_day_trajectory(
     ideal_nap_dt = last_end_dt + timedelta(minutes=base_ww)
     rem_budget = max(0, 195 - total_day_mins)
 
-    allow_late_bridge = (naps_today_count == 3 and day_awake_mins < 360 and rem_budget >= 20)
+    # Smart 3-nap graduation: if 3 naps already banked >= 135m (2h 15m) and Nap #3 ended at/after 2:15 PM, skip N4 for early 3-nap bedtime
+    natural_3nap_complete = (
+        naps_today_count == 3
+        and total_day_mins >= 135
+        and (last_end_dt.hour > 14 or (last_end_dt.hour == 14 and last_end_dt.minute >= 15))
+    )
+
+    allow_late_bridge = (
+        naps_today_count == 3
+        and not aborted_late_nap_today
+        and not natural_3nap_complete
+        and day_awake_mins < 360
+        and rem_budget >= 20
+    )
     cutoff_dt = now.replace(hour=18, minute=0, second=0, microsecond=0) if allow_late_bridge else now.replace(hour=17, minute=30, second=0, microsecond=0)
 
-    if ideal_nap_dt >= cutoff_dt or now >= cutoff_dt or rem_budget < 20 or naps_today_count >= 4:
+    if (
+        aborted_late_nap_today
+        or natural_3nap_complete
+        or ideal_nap_dt >= cutoff_dt
+        or now >= cutoff_dt
+        or rem_budget < 20
+        or naps_today_count >= 4
+    ):
         bed_ww = slot_targets["bed"]
         if naps_today_count >= 4:
             bed_ww = max(140, bed_ww)
+        elif aborted_late_nap_today or natural_3nap_complete:
+            # 3-nap early bedtime stretch: allow ~165-195m from last nap end, bounded to 5:30 PM - 8:30 PM
+            bed_ww = max(165, bed_ww + 35)
         else:
             if (0 < last_nap_mins < 35) or last_nap_rescued:
                 bed_ww = max(130, bed_ww - 15)
@@ -939,7 +986,10 @@ def evaluate_day_trajectory(
                 bed_ww = max(125, bed_ww - sleep_debt_trim)
 
         proj_bed = last_end_dt + timedelta(minutes=bed_ww)
-        earliest_bed = now.replace(hour=18, minute=30 if sleep_debt_trim > 0 else 45, second=0, microsecond=0)
+        if aborted_late_nap_today or natural_3nap_complete:
+            earliest_bed = now.replace(hour=17, minute=30, second=0, microsecond=0)
+        else:
+            earliest_bed = now.replace(hour=18, minute=30 if sleep_debt_trim > 0 else 45, second=0, microsecond=0)
         latest_bed = now.replace(hour=20, minute=30, second=0, microsecond=0)
         proj_bed = max(earliest_bed, min(latest_bed, proj_bed))
         effective_bed_ww = max(bed_ww, int((proj_bed - last_end_dt).total_seconds() / 60))
@@ -964,7 +1014,7 @@ def get_recommendation(
     mins_until_feed, mins_until_diaper, feed_after_bedtime, bedtime_feed_time_str,
     bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
     ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check,
-    feed_recently_refused, breather_active
+    feed_recently_refused, breather_active, aborted_late_nap_today
 ):
     if active_feed:
         f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
@@ -1100,6 +1150,21 @@ def get_recommendation(
         return (
             f"🛏️ **EARLY SLEEP PIVOT ({ww_fussy_count}x Fussy Resets at {mins_awake}m awake):** "
             f"Boredom resets are exhausted—stop entertaining and move straight into **{sleep_target_word}** now.{feed_note}{status_tail}"
+        )
+
+    if aborted_late_nap_today and is_final_stretch:
+        if mins_awake < target_ww - 15:
+            feed_cmd = f" Offer his feed now ({mins_since_feed}m / {hunger_threshold}m cycle)." if is_hungry_due else ""
+            return (
+                f"🛏️ **ABORTED LATE NAP — EARLY BEDTIME PIVOT ({mins_awake}m / {target_ww}m WW):** "
+                f"Skip Nap #4 today. Keep play calm in low light and start bath/bedtime wind-down in **{target_ww - 15 - mins_awake}m**.{feed_cmd}{status_tail}"
+            )
+        needs_bed_diaper = (mins_since_diaper is not None) and (mins_since_diaper >= 45)
+        diaper_cmd = " put on an overnight diaper," if needs_bed_diaper else ""
+        feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " offer his bedtime feed,"
+        return (
+            f"🛏️ **START EARLY 3-NAP BEDTIME NOW ({mins_awake}m awake):** "
+            f"Nap #4 was skipped—finish bath,{diaper_cmd}{feed_routine_cmd} and put him down for night sleep now.{status_tail}"
         )
 
     if recent_mood is not None:
@@ -1558,6 +1623,7 @@ def render_live_war_room():
     ww_screech_count = 0
     feed_recently_refused = False
     breather_active = False
+    aborted_late_nap_today = False
 
     if not active_sleep and last_end_dt and not hist_mood_df.empty:
         all_ww_moods = hist_mood_df[hist_mood_df["ts_dt"] >= last_end_dt]
@@ -1581,17 +1647,25 @@ def render_live_war_room():
             if not breather_rows.empty:
                 breather_active = True
 
+            aborted_rows = all_ww_moods[
+                all_ww_moods["action_taken"].fillna("").str.strip() == "Aborted Crib (5m Reset)"
+            ]
+            if not aborted_rows.empty and (now.hour > 15 or (now.hour == 15 and now.minute >= 15)):
+                aborted_late_nap_today = True
+
     (
         slot_targets, cal_note, best_calm_act, best_bored_act,
         action_leaderboard, overnight_insights, cross_correlations,
-        learned_day_feed_gap, learned_night_feed_gap, learned_diaper_gap
+        learned_day_feed_gap, learned_night_feed_gap, learned_diaper_gap,
+        transition_metrics
     ) = analyze_intelligence(hist_sleep_df, hist_mood_df, hist_feed_df, hist_diaper_df)
 
     sleep_debt_trim = 10 if (last_night_total_mins is not None and 240 <= last_night_total_mins < 570) else 0
 
     target_ww, target_label, target_val, pace_label, target_dt = evaluate_day_trajectory(
         active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins, last_nap_rescued,
-        total_day_mins, day_awake_mins, slot_targets, now, is_overnight_hours, sleep_debt_trim
+        total_day_mins, day_awake_mins, slot_targets, now, is_overnight_hours, sleep_debt_trim,
+        aborted_late_nap_today
     )
 
     target_delta = None
@@ -1604,7 +1678,10 @@ def render_live_war_room():
                 target_val = "Now"
                 target_delta = "Early sleep pivot"
 
-    if recent_mood_event is not None and not fatigue_override:
+    if aborted_late_nap_today and "Bedtime" in target_label and not target_delta:
+        target_delta = "3-nap early pivot"
+
+    if recent_mood_event is not None and not fatigue_override and not aborted_late_nap_today:
         if recent_mood_event["mood_tag"] in WIRED_TAGS and not is_overnight_hours:
             target_ww += 15
             if not active_sleep and last_end_dt and "Sweet Spot" in target_label:
@@ -1731,7 +1808,7 @@ def render_live_war_room():
         mins_until_feed, mins_until_diaper, feed_after_bedtime, bedtime_feed_time_str,
         bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
         ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check,
-        feed_recently_refused, breather_active
+        feed_recently_refused, breather_active, aborted_late_nap_today
     ))
 
     debt_tag = " • Short-night -10m WW trim" if sleep_debt_trim > 0 else ""
@@ -1790,7 +1867,7 @@ def render_live_war_room():
         e3.metric("Day Feeds & Output", f"{e_debrief['d_feed_cnt']} feeds", delta=f"{e_debrief['d_feed_mins']}m • {e_debrief['d_diaper_str']}")
 
         st.markdown(
-            f"* **Daytime Moods:** **{e_debrief['d_fussy_cnt']}** fussy resets / **{e_debrief['d_screech_cnt']}** cortisol screeches\n"
+            f"* **Daytime Moods & Resistance:** **{e_debrief['d_fussy_cnt']}** fussy resets / **{e_debrief['d_screech_cnt']}** screeches / **{e_debrief['d_aborted_cnt']}** aborted naps\n"
             f"* **Tonight's Game Plan:**"
         )
         for plan_line in e_debrief["tonight_plan"]:
@@ -1800,7 +1877,7 @@ def render_live_war_room():
     col_a, col_b = st.columns(2)
     with col_a:
         if not active_sleep:
-            default_sleep_idx = 1 if (now.hour >= 18 or now.hour < 6) else 0
+            default_sleep_idx = 1 if (now.hour >= 18 or now.hour < 6 or aborted_late_nap_today) else 0
             sleep_kind = st.radio("Sleep Type", ["Nap", "Night"], index=default_sleep_idx, horizontal=True)
             if st.button("▶️ Fell Asleep Now", use_container_width=True, type="primary"):
                 db.table("sleep_logs").insert({
@@ -2283,6 +2360,23 @@ def render_live_war_room():
                     i2.metric("Rescued Naps", f"{len(rescued_naps)}", delta="Keep logging to compare")
         else:
             st.caption("Log a few naps to unlock 7-day sleep trends.")
+
+        t1, t2 = st.columns(2)
+        t1.metric(
+            "7-Day Aborted Naps",
+            f"{transition_metrics['aborted_7d']}",
+            delta=f"{transition_metrics['late_aborted_7d']} late-day N4 refusals"
+        )
+        readiness_val = (
+            "Ready / Active"
+            if (transition_metrics["late_aborted_7d"] >= 2 or transition_metrics["days_3nap_7d"] >= 3)
+            else "Building"
+        )
+        t2.metric(
+            "3-Nap Transition",
+            readiness_val,
+            delta=f"{transition_metrics['days_3nap_7d']} 3-nap days (7d)"
+        )
 
         if overnight_insights:
             on_df = pd.DataFrame(overnight_insights)
