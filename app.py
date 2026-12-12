@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 import altair as alt
 import pytz
+import urllib.request
 
 st.set_page_config(page_title="Calvin Sleep War Room", page_icon="🍼", layout="centered")
 TZ = pytz.timezone("America/New_York")
@@ -85,6 +86,44 @@ def fmt_hm(total_mins):
     hrs = int(total_mins) // 60
     mins = int(total_mins) % 60
     return f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
+
+# --- NTFY PUSH NOTIFICATION ENGINE (DEDUPLICATED) ---
+@st.cache_resource
+def get_sent_push_registry():
+    return {}
+
+def send_ntfy_alert(title, message, priority="default", tags="baby_bottle", dedup_key=None):
+    topic = st.secrets.get("NTFY_TOPIC", "").strip()
+    if not topic:
+        return False
+
+    registry = get_sent_push_registry()
+    now_ts = datetime.now(TZ).timestamp()
+    if dedup_key:
+        # Prune entries older than 6 hours
+        stale_keys = [k for k, ts in registry.items() if now_ts - ts > 21600]
+        for k in stale_keys:
+            del registry[k]
+        if dedup_key in registry:
+            return False
+
+    try:
+        clean_title = title.encode("ascii", "ignore").decode("ascii").strip() or "Calvin Sleep War Room"
+        req = urllib.request.Request(
+            f"https://ntfy.sh/{topic}",
+            data=message.encode("utf-8"),
+            method="POST"
+        )
+        req.add_header("Title", clean_title)
+        req.add_header("Priority", str(priority))
+        req.add_header("Tags", tags)
+        req.add_header("Click", "https://calvin-sleep.streamlit.app")
+        urllib.request.urlopen(req, timeout=4)
+        if dedup_key:
+            registry[dedup_key] = now_ts
+        return True
+    except Exception:
+        return False
 
 # --- SMART MOBILE TIME PARSER (HANDLES 24-HR VS 12-HR PM CONFUSION) ---
 def resolve_mobile_time(t_val, now_dt):
@@ -344,8 +383,8 @@ def build_morning_debrief(
 ):
     yest_start = today_start - timedelta(days=1)
     yest_day_cutoff = yest_start - timedelta(minutes=30)
-    night_start_cutoff = yest_start + timedelta(hours=11)  # ~5:00 PM yesterday
-    morning_end_cutoff = today_start + timedelta(hours=2)  # ~8:00 AM today
+    night_start_cutoff = yest_start + timedelta(hours=11)
+    morning_end_cutoff = today_start + timedelta(hours=2)
 
     y_nap_count = 0
     y_nap_mins = 0
@@ -359,7 +398,6 @@ def build_morning_debrief(
     n_false_start = False
 
     if not sleep_df.empty:
-        # Yesterday's daytime naps
         y_naps = sleep_df[
             (sleep_df["sleep_type"] == "Nap")
             & (sleep_df["start_dt"] >= yest_day_cutoff)
@@ -370,7 +408,6 @@ def build_morning_debrief(
             y_nap_mins = int(round(y_naps["dur"].sum()))
             y_rescued_cnt = int(y_naps["rescued"].sum())
 
-        # Yesterday's morning wake for daytime awake span calculation
         y_morning_wakes = sleep_df[
             (sleep_df["sleep_type"] == "Night")
             & (sleep_df["end_dt"] >= yest_day_cutoff)
@@ -378,7 +415,6 @@ def build_morning_debrief(
         ].sort_values("end_dt")
         y_wake_dt = y_morning_wakes.iloc[0]["end_dt"] if not y_morning_wakes.empty else None
 
-        # Last night's sleep segments (from ~5 PM yesterday through this morning)
         last_night_segs = sleep_df[
             (sleep_df["sleep_type"] == "Night")
             & (sleep_df["start_dt"] >= night_start_cutoff)
@@ -398,7 +434,6 @@ def build_morning_debrief(
                 y_span = int((first_bed_dt - y_wake_dt).total_seconds() / 60)
                 y_awake_str = fmt_hm(max(0, y_span - y_nap_mins))
 
-    # Yesterday's daytime moods
     y_fussy_cnt = 0
     y_screech_cnt = 0
     if not mood_df.empty:
@@ -410,7 +445,6 @@ def build_morning_debrief(
             y_fussy_cnt = int((y_moods["mood_tag"] == "Fussy / Bored").sum())
             y_screech_cnt = int((y_moods["mood_tag"] == "Cortisol Screech").sum())
 
-    # Last night's feeds & 24h totals
     n_feed_cnt = 0
     n_feed_mins = 0
     y24_feed_cnt = 0
@@ -436,7 +470,6 @@ def build_morning_debrief(
             d_c = sum("Dirty" in str(t) for t in y24_diapers["diaper_type"])
             y24_diaper_str = f"{w_c}💧/{d_c}💩"
 
-    # Build plain-English adjustment explanation
     adjustments = []
     if n_total_mins > 0:
         if sleep_debt_trim > 0:
@@ -817,7 +850,6 @@ def evaluate_day_trajectory(
     if ideal_nap_dt >= cutoff_dt or now >= cutoff_dt or rem_budget < 20 or naps_today_count >= 4:
         bed_ww = slot_targets["bed"]
         if naps_today_count >= 4:
-            # Post-bridge catnap: keep at least 140m to build evening sleep pressure toward ~7 AM wake-up
             bed_ww = max(140, bed_ww)
         else:
             if (0 < last_nap_mins < 35) or last_nap_rescued:
@@ -826,7 +858,6 @@ def evaluate_day_trajectory(
                 bed_ww = max(125, bed_ww - sleep_debt_trim)
 
         proj_bed = last_end_dt + timedelta(minutes=bed_ww)
-        # Anchor bedtime between 6:30 PM (recovery) / 6:45 PM (standard) and 8:30 PM to protect ~7:00 AM wake-up
         earliest_bed = now.replace(hour=18, minute=30 if sleep_debt_trim > 0 else 45, second=0, microsecond=0)
         latest_bed = now.replace(hour=20, minute=30, second=0, microsecond=0)
         proj_bed = max(earliest_bed, min(latest_bed, proj_bed))
@@ -1072,6 +1103,127 @@ def get_recommendation(
         return f"🎯 **START WIND-DOWN NOW ({mins_awake}m awake{rescue_note}):**{diaper_cmd} straight into your 10-min dark room routine. If he screeches past 5m, abort and reset outside.{status_tail}"
 
     return f"🚨 **OVERTIRED — SETTLE IMMEDIATELY ({mins_awake}m awake):** Past {target_ww}m window. Use **{best_calm}** or motion rocking right now.{status_tail}"
+
+# --- EVALUATE & FIRE PUSH NOTIFICATIONS (NTFY) ---
+def evaluate_and_send_pushes(
+    active_sleep, active_feed, last_end_dt, mins_awake, target_ww, target_label, target_val,
+    total_day_mins, naps_today_count, pace_label, is_overnight_hours,
+    mins_since_feed, hunger_threshold, mins_since_diaper, learned_diaper_gap,
+    fatigue_override, ww_screech_count, feed_recently_refused, breather_active, now
+):
+    if not st.secrets.get("NTFY_TOPIC", "").strip():
+        return
+
+    anchor_key = (
+        f"sleep_{active_sleep['id']}"
+        if active_sleep
+        else (last_end_dt.strftime("%Y%m%d_%H%M") if last_end_dt else now.strftime("%Y%m%d_%H"))
+    )
+
+    # 1. Active Nap Cap Alerts
+    if active_sleep and active_sleep.get("sleep_type") == "Nap":
+        start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
+        asleep_mins = max(0, int((now - start_dt).total_seconds() / 60))
+        current_nap_num = naps_today_count + 1
+        if current_nap_num >= 4 and asleep_mins >= 25:
+            send_ntfy_alert(
+                "Wake Calvin Now (25m Bridge Cap)",
+                f"Nap #{current_nap_num} hit 25m. Wake him gently now so he builds bedtime sleep pressure.",
+                priority="high",
+                tags="alarm_clock",
+                dedup_key=f"cap_bridge_{anchor_key}"
+            )
+        elif asleep_mins >= 90:
+            send_ntfy_alert(
+                "Wake Calvin Now (90m Cap)",
+                f"Nap #{current_nap_num} hit the 90-minute single-nap cap.",
+                priority="high",
+                tags="alarm_clock",
+                dedup_key=f"cap_90m_{anchor_key}"
+            )
+        elif total_day_mins + asleep_mins >= 190:
+            send_ntfy_alert(
+                "Wake Calvin Now (Daily Sleep Cap)",
+                "Total daytime sleep reached ~3h 15m. Wake him gently now to protect tonight's sleep.",
+                priority="high",
+                tags="alarm_clock",
+                dedup_key=f"cap_day_{anchor_key}"
+            )
+        return
+
+    if active_sleep or active_feed or is_overnight_hours:
+        return
+
+    # 2. Early Sleep Pivot & Cortisol Screech Alerts
+    if fatigue_override:
+        if ww_screech_count >= 1:
+            send_ntfy_alert(
+                "Early Sleep Pivot — Cortisol Screech",
+                f"Calvin hit a cortisol screech at {mins_awake}m awake. Switch to dark room wind-down now.",
+                priority="high",
+                tags="warning",
+                dedup_key=f"pivot_screech_{anchor_key}"
+            )
+        else:
+            send_ntfy_alert(
+                "Early Sleep Pivot Triggered",
+                f"Multiple fussy resets logged ({mins_awake}m awake). Skip more play and start dark wind-down now.",
+                priority="high",
+                tags="sleeping",
+                dedup_key=f"pivot_fussy_{anchor_key}"
+            )
+        return
+
+    # 3. Wind-Down & Bedtime Routine Window Alerts
+    is_final_stretch = ("Final Stretch" in pace_label)
+    if is_final_stretch:
+        if target_ww - 15 <= mins_awake <= target_ww - 5:
+            send_ntfy_alert(
+                "Start Bedtime Routine Now",
+                f"Calvin is at {mins_awake}m awake. Start bath/feed/wind-down now for your ~{target_val} bedtime.",
+                priority="high",
+                tags="crescent_moon",
+                dedup_key=f"bed_routine_{anchor_key}"
+            )
+    else:
+        if target_ww - 12 <= mins_awake <= target_ww - 7:
+            send_ntfy_alert(
+                f"Wind-Down Soon ({target_label}: {target_val})",
+                f"Calvin is at {mins_awake}m awake. Start your 10-min dark room wind-down in ~{max(0, target_ww - 10 - mins_awake)}m.",
+                priority="default",
+                tags="sleeping",
+                dedup_key=f"winddown_soon_{anchor_key}"
+            )
+        elif target_ww - 5 <= mins_awake <= target_ww + 5:
+            send_ntfy_alert(
+                f"Put Calvin Down Now ({target_val})",
+                f"Hit {mins_awake}m / {target_ww}m wake window—put him down now before overtiredness sets in.",
+                priority="high",
+                tags="dart",
+                dedup_key=f"putdown_now_{anchor_key}"
+            )
+
+    # 4. Feed & Diaper Due Alerts
+    if (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold) and (not feed_recently_refused):
+        feed_bucket = (mins_since_feed // 60)
+        send_ntfy_alert(
+            "Feed Due Now",
+            f"It's been {mins_since_feed}m since Calvin's last feed (~{hunger_threshold}m cycle).",
+            priority="default",
+            tags="baby_bottle",
+            dedup_key=f"feed_due_{anchor_key}_{feed_bucket}"
+        )
+
+    diaper_due_threshold = int(learned_diaper_gap * 0.85)
+    if (mins_since_diaper is not None) and (mins_since_diaper >= diaper_due_threshold):
+        diaper_bucket = (mins_since_diaper // 60)
+        send_ntfy_alert(
+            "Diaper Check Due",
+            f"It's been {mins_since_diaper}m since Calvin's last diaper change (~{learned_diaper_gap}m cycle).",
+            priority="low",
+            tags="droplet",
+            dedup_key=f"diaper_due_{anchor_key}_{diaper_bucket}"
+        )
 
 # --- LIVE AUTO-REFRESHING DASHBOARD FRAGMENT (60s TICK) ---
 @st.fragment(run_every=60)
@@ -1386,6 +1538,14 @@ def render_live_war_room():
     if mins_since_diaper is not None:
         mins_until_diaper = max(0, int(learned_diaper_gap * 0.85) - mins_since_diaper)
 
+    # Fire deduplicated push alerts to subscribed phones
+    evaluate_and_send_pushes(
+        active_sleep, active_feed, last_end_dt, mins_awake, target_ww, target_label, target_val,
+        total_day_mins, naps_today_count, pace_label, is_overnight_hours,
+        mins_since_feed, hunger_threshold, mins_since_diaper, learned_diaper_gap,
+        fatigue_override, ww_screech_count, feed_recently_refused, breather_active, now
+    )
+
     st.title("🍼 Calvin Sleep & Mood War Room")
     live_nap_count = naps_today_count + (1 if active_sleep and active_sleep["sleep_type"] == "Nap" else 0)
     day_sleep_caption = f"💤 Day sleep: **{fmt_hm(live_day_sleep_mins)}** ({live_nap_count}n)"
@@ -1444,8 +1604,24 @@ def render_live_war_room():
         ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check,
         feed_recently_refused, breather_active
     ))
+
     debt_tag = " • Short-night -10m WW trim" if sleep_debt_trim > 0 else ""
-    st.caption(f"🧠 {cal_note} • Full feed: ≥{learned_full_mins}m{debt_tag}")
+    ntfy_configured = bool(st.secrets.get("NTFY_TOPIC", "").strip())
+    push_tag = " • 📲 Push On" if ntfy_configured else ""
+    cap_col, test_col = st.columns([4, 1])
+    cap_col.caption(f"🧠 {cal_note} • Full feed: ≥{learned_full_mins}m{debt_tag}{push_tag}")
+    if ntfy_configured:
+        if test_col.button("📲 Test Push", use_container_width=True):
+            ok = send_ntfy_alert(
+                "Calvin War Room Connected",
+                f"Test push sent by {parent} at {now.strftime('%I:%M %p').lstrip('0')}.",
+                priority="default",
+                tags="white_check_mark"
+            )
+            if ok:
+                st.toast("Test notification sent to subscribed phones!")
+            else:
+                st.toast("Push failed—verify NTFY_TOPIC in Streamlit Secrets.")
 
     # --- DAILY MORNING 24-HOUR DEBRIEF & TODAY'S ADJUSTMENTS ---
     debrief = build_morning_debrief(
@@ -1570,6 +1746,14 @@ def render_live_war_room():
                 "logged_by": parent,
                 "action_taken": action
             }).execute()
+            if action == "Crib Pause / Parent Breather (3–5m)" or mood == "Cortisol Screech":
+                partner = "Ashley" if parent == "Daniel" else "Daniel"
+                send_ntfy_alert(
+                    f"Heads-Up for {partner} ({mood})",
+                    f"{parent} logged '{mood}' ({action}) at {mins_awake}m awake.",
+                    priority="high",
+                    tags="sos"
+                )
             st.rerun()
 
     # --- BACKDATE / EDIT / DELETE EXPANDER ---
