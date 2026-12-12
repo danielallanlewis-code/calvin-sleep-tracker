@@ -336,6 +336,160 @@ def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df,
     )
     return chart
 
+# --- MORNING 24-HOUR DEBRIEF & TODAY'S GAME PLAN BUILDER ---
+def build_morning_debrief(
+    today_start, sleep_df, feed_df, diaper_df, mood_df,
+    slot_targets, sleep_debt_trim, best_calm_act, best_bored_act,
+    learned_day_feed_gap, learned_diaper_gap, morning_wake_str
+):
+    yest_start = today_start - timedelta(days=1)
+    yest_day_cutoff = yest_start - timedelta(minutes=30)
+    night_start_cutoff = yest_start + timedelta(hours=11)  # ~5:00 PM yesterday
+    morning_end_cutoff = today_start + timedelta(hours=2)  # ~8:00 AM today
+
+    y_nap_count = 0
+    y_nap_mins = 0
+    y_rescued_cnt = 0
+    y_awake_str = "—"
+    y_bed_str = "Not logged"
+
+    n_total_mins = 0
+    n_longest_mins = 0
+    n_wakes = 0
+    n_false_start = False
+
+    if not sleep_df.empty:
+        # Yesterday's daytime naps
+        y_naps = sleep_df[
+            (sleep_df["sleep_type"] == "Nap")
+            & (sleep_df["start_dt"] >= yest_day_cutoff)
+            & (sleep_df["start_dt"] < night_start_cutoff)
+        ].sort_values("start_dt")
+        if not y_naps.empty:
+            y_nap_count = len(y_naps)
+            y_nap_mins = int(round(y_naps["dur"].sum()))
+            y_rescued_cnt = int(y_naps["rescued"].sum())
+
+        # Yesterday's morning wake for daytime awake span calculation
+        y_morning_wakes = sleep_df[
+            (sleep_df["sleep_type"] == "Night")
+            & (sleep_df["end_dt"] >= yest_day_cutoff)
+            & (sleep_df["end_dt"] < yest_start + timedelta(hours=5))
+        ].sort_values("end_dt")
+        y_wake_dt = y_morning_wakes.iloc[0]["end_dt"] if not y_morning_wakes.empty else None
+
+        # Last night's sleep segments (from ~5 PM yesterday through this morning)
+        last_night_segs = sleep_df[
+            (sleep_df["sleep_type"] == "Night")
+            & (sleep_df["start_dt"] >= night_start_cutoff)
+            & (sleep_df["end_dt"] <= morning_end_cutoff)
+            & (~sleep_df["notes"].fillna("").str.contains("morning wake anchor"))
+        ].sort_values("start_dt")
+
+        if not last_night_segs.empty:
+            first_bed_dt = last_night_segs.iloc[0]["start_dt"]
+            y_bed_str = first_bed_dt.strftime("%I:%M %p").lstrip("0")
+            n_total_mins = int(round(last_night_segs["dur"].sum()))
+            n_longest_mins = int(round(last_night_segs["dur"].max()))
+            n_wakes = max(0, len(last_night_segs) - 1)
+            n_false_start = bool(last_night_segs.iloc[0]["dur"] <= 45)
+
+            if y_wake_dt and first_bed_dt > y_wake_dt:
+                y_span = int((first_bed_dt - y_wake_dt).total_seconds() / 60)
+                y_awake_str = fmt_hm(max(0, y_span - y_nap_mins))
+
+    # Yesterday's daytime moods
+    y_fussy_cnt = 0
+    y_screech_cnt = 0
+    if not mood_df.empty:
+        y_moods = mood_df[
+            (mood_df["ts_dt"] >= yest_day_cutoff)
+            & (mood_df["ts_dt"] < night_start_cutoff)
+        ]
+        if not y_moods.empty:
+            y_fussy_cnt = int((y_moods["mood_tag"] == "Fussy / Bored").sum())
+            y_screech_cnt = int((y_moods["mood_tag"] == "Cortisol Screech").sum())
+
+    # Last night's feeds & 24h totals
+    n_feed_cnt = 0
+    n_feed_mins = 0
+    y24_feed_cnt = 0
+    y24_diaper_str = "0💧/0💩"
+
+    if not feed_df.empty:
+        y24_feeds = feed_df[
+            (feed_df["end_dt"] >= yest_day_cutoff)
+            & (feed_df["end_dt"] <= morning_end_cutoff)
+        ]
+        y24_feed_cnt = len(y24_feeds)
+        n_feeds = y24_feeds[y24_feeds["start_dt"] >= night_start_cutoff]
+        n_feed_cnt = len(n_feeds)
+        n_feed_mins = int(round(n_feeds["dur"].sum())) if not n_feeds.empty else 0
+
+    if not diaper_df.empty:
+        y24_diapers = diaper_df[
+            (diaper_df["ts_dt"] >= yest_day_cutoff)
+            & (diaper_df["ts_dt"] <= morning_end_cutoff)
+        ]
+        if not y24_diapers.empty:
+            w_c = sum("Wet" in str(t) for t in y24_diapers["diaper_type"])
+            d_c = sum("Dirty" in str(t) for t in y24_diapers["diaper_type"])
+            y24_diaper_str = f"{w_c}💧/{d_c}💩"
+
+    # Build plain-English adjustment explanation
+    adjustments = []
+    if n_total_mins > 0:
+        if sleep_debt_trim > 0:
+            adjustments.append(
+                f"**Recovery Trim Active (-{sleep_debt_trim}m WWs):** Last night totaled **{fmt_hm(n_total_mins)}** (under the 9h 30m consolidated threshold), "
+                f"so today's wake windows are trimmed by **{sleep_debt_trim}m** and the earliest bedtime floor is set to **6:30 PM**."
+            )
+        else:
+            adjustments.append(
+                f"**Full Baseline Windows Active (No Debt Trim):** Last night hit **{fmt_hm(n_total_mins)}** (longest stretch **{fmt_hm(n_longest_mins)}**), "
+                f"so the app is running full calibrated windows today (**N1 {slot_targets[1]}m → N2 {slot_targets[2]}m → N3+ {slot_targets[3]}m → Bed {slot_targets['bed']}m**) with a **6:45 PM** earliest bedtime anchor toward ~7:00 AM."
+            )
+    else:
+        adjustments.append(
+            f"**Baseline Pacing Active:** Running calibrated windows (**N1 {slot_targets[1]}m → N2 {slot_targets[2]}m → N3+ {slot_targets[3]}m → Bed {slot_targets['bed']}m**) anchored toward a **6:45 PM+** bedtime."
+        )
+
+    if n_false_start:
+        adjustments.append(
+            "**False-Start Watch:** Yesterday's first night stretch ended ≤45m—if Calvin has 2+ fussy resets past 70m awake today, the app will trigger an **Early Sleep Pivot** before cortisol builds up."
+        )
+    elif y_screech_cnt == 0 and n_total_mins >= 570:
+        adjustments.append(
+            "**Steady Rhythm:** Zero cortisol screeches yesterday + consolidated night sleep—stick to 1–2 environmental shifts (**"
+            + best_bored_act
+            + "**) before dark wind-down."
+        )
+    else:
+        adjustments.append(
+            f"**Top Calming & Reset Tools:** Best calm hold is **{best_bored_act}** for early boredom and **{best_calm_act}** if overstimulated; "
+            f"feed cadence is calibrated to **~{learned_day_feed_gap}m** and diaper checks every **~{int(learned_diaper_gap * 0.85)}m**."
+        )
+
+    return {
+        "y_nap_count": y_nap_count,
+        "y_nap_mins": y_nap_mins,
+        "y_rescued_cnt": y_rescued_cnt,
+        "y_awake_str": y_awake_str,
+        "y_bed_str": y_bed_str,
+        "y_fussy_cnt": y_fussy_cnt,
+        "y_screech_cnt": y_screech_cnt,
+        "n_total_mins": n_total_mins,
+        "n_longest_mins": n_longest_mins,
+        "n_wakes": n_wakes,
+        "n_false_start": n_false_start,
+        "n_feed_cnt": n_feed_cnt,
+        "n_feed_mins": n_feed_mins,
+        "y24_feed_cnt": y24_feed_cnt,
+        "y24_diaper_str": y24_diaper_str,
+        "morning_wake_str": morning_wake_str,
+        "adjustments": adjustments
+    }
+
 # --- SIMPLE FAMILY PIN GATE ---
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
@@ -1292,6 +1446,30 @@ def render_live_war_room():
     ))
     debt_tag = " • Short-night -10m WW trim" if sleep_debt_trim > 0 else ""
     st.caption(f"🧠 {cal_note} • Full feed: ≥{learned_full_mins}m{debt_tag}")
+
+    # --- DAILY MORNING 24-HOUR DEBRIEF & TODAY'S ADJUSTMENTS ---
+    debrief = build_morning_debrief(
+        today_start, hist_sleep_df, hist_feed_df, hist_diaper_df, hist_mood_df,
+        slot_targets, sleep_debt_trim, best_calm_act, best_bored_act,
+        learned_day_feed_gap, learned_diaper_gap, morning_wake_str
+    )
+    with st.expander("🌅 Morning 24-Hour Debrief & Today's Game Plan", expanded=(6 <= now.hour < 11)):
+        m1, m2, m3 = st.columns(3)
+        y_nap_label = f"{debrief['y_nap_count']} naps ({debrief['y_rescued_cnt']} rescued)" if debrief["y_rescued_cnt"] > 0 else f"{debrief['y_nap_count']} naps"
+        m1.metric("Yesterday Day", fmt_hm(debrief["y_nap_mins"]) if debrief["y_nap_mins"] > 0 else "—", delta=y_nap_label)
+        n_wake_word = "wake" if debrief["n_wakes"] == 1 else "wakes"
+        m2.metric("Last Night", fmt_hm(debrief["n_total_mins"]) if debrief["n_total_mins"] > 0 else "—", delta=f"{debrief['n_wakes']} {n_wake_word}")
+        m3.metric("Longest Stretch", fmt_hm(debrief["n_longest_mins"]) if debrief["n_longest_mins"] > 0 else "—", delta=f"Wake: {debrief['morning_wake_str']}")
+
+        st.markdown(
+            f"* **Yesterday Daytime:** **{debrief['y_awake_str']}** awake • Bedtime at **{debrief['y_bed_str']}** • "
+            f"**{debrief['y_fussy_cnt']}** fussy logs / **{debrief['y_screech_cnt']}** screeches\n"
+            f"* **Overnight & 24h Intake:** **{debrief['n_feed_cnt']}** night feeds (**{debrief['n_feed_mins']}m**) • "
+            f"**{debrief['y24_feed_cnt']}** total feeds & **{debrief['y24_diaper_str']}** output in the 24h cycle"
+        )
+        st.markdown("**How the App Is Adjusting Today:**")
+        for adj_line in debrief["adjustments"]:
+            st.markdown(f"- {adj_line}")
 
     # --- 1-TAP LIVE LOGGING ---
     col_a, col_b = st.columns(2)
