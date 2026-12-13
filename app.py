@@ -621,9 +621,9 @@ def build_evening_daytime_debrief(
         tonight_plan.append(
             f"**3-Nap Early Bedtime Pivot Active ({d_aborted_cnt}x Aborted Crib):** Skipping Nap #4 today—aim for an early bedtime around **{bed_display}** with calm, dark wind-down (**{best_calm_act}**) to prevent overtiredness."
         )
-    elif d_nap_mins < 120 or d_screech_cnt >= 1:
+    elif d_nap_mins < 140 or d_screech_cnt >= 1:
         tonight_plan.append(
-            f"**High Sleep Pressure Tonight ({fmt_hm(d_nap_mins)} day sleep / {d_screech_cnt} screeches):** Aim for the front of the bedtime window (**{bed_display}**) and keep pre-bed wind-down dark and low-stimulation (**{best_calm_act}**)."
+            f"**High Sleep Pressure Tonight ({fmt_hm(d_nap_mins)} day sleep / {d_screech_cnt} screeches):** Aim for an early bedtime around **{bed_display}** and keep pre-bed wind-down dark and low-stimulation (**{best_calm_act}**)."
         )
     elif d_nap_mins > 195:
         tonight_plan.append(
@@ -1012,7 +1012,7 @@ def evaluate_day_trajectory(
 
     natural_3nap_complete = (
         naps_today_count == 3
-        and total_day_mins >= 135
+        and total_day_mins >= 120
         and (last_end_dt.hour > 14 or (last_end_dt.hour == 14 and last_end_dt.minute >= 15))
     )
 
@@ -1020,7 +1020,7 @@ def evaluate_day_trajectory(
         naps_today_count == 3
         and not aborted_late_nap_today
         and not natural_3nap_complete
-        and day_awake_mins < 390
+        and day_awake_mins < 420
         and rem_budget >= 20
     )
     cutoff_dt = now.replace(hour=18, minute=0, second=0, microsecond=0) if allow_late_bridge else now.replace(hour=17, minute=30, second=0, microsecond=0)
@@ -1036,15 +1036,19 @@ def evaluate_day_trajectory(
         bed_ww = slot_targets["bed"]
         if naps_today_count >= 4:
             bed_ww = max(145, bed_ww)
-        elif aborted_late_nap_today or natural_3nap_complete:
-            bed_ww = max(165, bed_ww + 20)
+        elif aborted_late_nap_today:
+            bed_ww = max(165, bed_ww + 15)
+        elif natural_3nap_complete:
+            bed_ww = max(155, bed_ww)
         else:
             if sleep_debt_trim > 0:
                 bed_ww = max(135, bed_ww - sleep_debt_trim)
 
         proj_bed = last_end_dt + timedelta(minutes=bed_ww)
-        if aborted_late_nap_today or natural_3nap_complete:
+        if aborted_late_nap_today or (natural_3nap_complete and total_day_mins < 140):
             earliest_bed = now.replace(hour=17, minute=45, second=0, microsecond=0)
+        elif natural_3nap_complete:
+            earliest_bed = now.replace(hour=18, minute=15, second=0, microsecond=0)
         else:
             earliest_bed = now.replace(hour=18, minute=30 if sleep_debt_trim > 0 else 45, second=0, microsecond=0)
         latest_bed = now.replace(hour=20, minute=30, second=0, microsecond=0)
@@ -1097,11 +1101,15 @@ def get_recommendation(
             if total_day_mins + asleep_mins >= 190:
                 return f"🛑 **WAKE HIM NOW:** Total day sleep hit ~3h 15m. Wake him gently now to prevent a split night.{feed_after_wake}"
             if 18 <= asleep_mins <= 35:
-                should_rescue = (current_nap_num <= 2) and (total_day_mins < 130) and (now.hour < 15 or (now.hour == 15 and now.minute < 30))
+                should_rescue = (
+                    ((current_nap_num <= 2) or (current_nap_num == 3 and total_day_mins < 85))
+                    and (total_day_mins < 130)
+                    and (now.hour < 15 or (now.hour == 15 and now.minute < 30))
+                )
                 if should_rescue:
                     return (
                         f"👀 **Cycle Transition ({asleep_mins}m asleep) — RESCUE THIS NAP:** "
-                        f"Pause 5m if he stirs; if he stays awake, rock/pat for up to 15m to lock in a 3-nap day.{feed_after_wake}"
+                        f"Pause 5m if he stirs; if he stays awake, rock/pat for up to 15–30m (cap by 3:20 PM) to lock in a 3-nap day.{feed_after_wake}"
                     )
                 return (
                     f"👀 **Cycle Transition ({asleep_mins}m asleep) — DO NOT RESCUE:** "
@@ -1273,7 +1281,7 @@ def get_recommendation(
         if is_hungry_due:
             return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Offer a feed now before starting his 4th bridge catnap wind-down in **{max(0, target_ww - 10 - mins_awake)}m**.{status_tail}"
         if mins_awake < target_ww - 10:
-            return f"🌉 **4-NAP BRIDGE MODE ({mins_awake}m / {target_ww}m WW):** Start a quick 20–25m bridge catnap wind-down in **{target_ww - 10 - mins_awake}m** so he makes it to a 6:30–7:00 PM bedtime.{status_tail}"
+            return f"🌉 **4-NAP BRIDGE MODE ({mins_awake}m / {target_ww}m WW):** Start a quick 20–25m bridge catnap wind-down in **{target_ww - 10 - mins_awake}m** so he makes it to a 6:30–7:30 PM bedtime.{status_tail}"
         diaper_cmd = " Change diaper first, then put" if diaper_due else " Put"
         return f"🎯 **START BRIDGE CATNAP NOW ({mins_awake}m awake):**{diaper_cmd} him down now and cap this 4th nap at **25 mins** to protect bedtime.{status_tail}"
 
@@ -1372,11 +1380,15 @@ def evaluate_and_send_pushes(
                 dedup_key=f"cap_day_{anchor_key}"
             )
         elif 19 <= asleep_mins <= 24:
-            should_rescue = (current_nap_num <= 2) and (total_day_mins < 130) and (now.hour < 15 or (now.hour == 15 and now.minute < 30))
+            should_rescue = (
+                ((current_nap_num <= 2) or (current_nap_num == 3 and total_day_mins < 85))
+                and (total_day_mins < 130)
+                and (now.hour < 15 or (now.hour == 15 and now.minute < 30))
+            )
             if should_rescue:
                 send_ntfy_alert(
                     f"Nap #{current_nap_num} Cycle Transition (~{asleep_mins}m)",
-                    "Watch the monitor: if Calvin stirs, pause 5m then rescue/rock up to 15m to lock in a 3-nap day.",
+                    "Watch the monitor: if Calvin stirs, pause 5m then rescue/rock up to 15–30m to lock in a 3-nap day.",
                     priority="high",
                     tags="eyes",
                     dedup_key=f"rescue_watch_{anchor_key}"
@@ -1857,7 +1869,7 @@ def render_live_war_room():
         )
     else:
         sleep_awake_strip = (
-            f"⏱️ Day awake: **{fmt_hm(day_awake_mins)} / ~9h 15m** • "
+            f"⏱️ Day awake: **{fmt_hm(day_awake_mins)} / ~9h 45m** • "
             f"{day_sleep_caption} • {night_sleep_caption}"
         )
 
