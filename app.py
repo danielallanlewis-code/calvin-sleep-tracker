@@ -708,7 +708,7 @@ def build_evening_daytime_debrief(
     bed_display = target_val if ("Final Stretch" in pace_label or "Bedtime" in pace_label) else ("6:30 PM – 7:00 PM" if sleep_debt_trim > 0 else "6:45 PM – 7:15 PM")
     if d_aborted_cnt >= 1 and d_nap_count == 3:
         tonight_plan.append(
-            f"**3-Nap Early Bedtime Pivot Active ({d_aborted_cnt}x Aborted Crib):** Skipping Nap #4 today—aim for an early bedtime around **{bed_display}** with calm, dark wind-down (**{best_calm_act}**) to prevent overtiredness."
+            f"**3-Nap Early Bedtime Pivot Active ({d_aborted_cnt}x Aborted Nap):** Skipping Nap #4 today—aim for an early bedtime around **{bed_display}** with calm, dark wind-down (**{best_calm_act}**) to prevent overtiredness."
         )
     elif d_nap_mins < 140 or d_screech_cnt >= 1:
         tonight_plan.append(
@@ -921,7 +921,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
             if recent_samples[k] and early_samples[k]:
                 slot_deltas[k] = int(round(pd.Series(recent_samples[k]).median() - pd.Series(early_samples[k]).median()))
 
-        if (wired_7d_count + aborted_7d_count) >= 2:
+        if wired_7d_count >= 2:
             for k in (2, 3, "bed"):
                 lo, hi = bounds[k]
                 slot_targets[k] = min(hi, slot_targets[k] + 10)
@@ -1048,7 +1048,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
         personal_awake_base = int(round((dev_profile["awake_mid"] * 0.5) + (hist_med_awake * 0.5)))
 
     temperament_offset = 0
-    if (wired_7d_count + aborted_7d_count) >= 2:
+    if wired_7d_count >= 2:
         temperament_offset += 15
     if screech_7d_count >= 2:
         temperament_offset -= 15
@@ -1213,7 +1213,8 @@ def get_recommendation(
     mins_until_feed, mins_until_diaper, feed_after_bedtime, bedtime_feed_time_str,
     bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
     ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check,
-    feed_recently_refused, breather_active, aborted_late_nap_today, live_night_sleep_mins=0, day_cap=195
+    feed_recently_refused, breather_active, aborted_late_nap_today, aborted_current_ww=False,
+    aborted_time_str=None, live_night_sleep_mins=0, day_cap=195
 ):
     if active_feed:
         f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
@@ -1249,7 +1250,7 @@ def get_recommendation(
                 if should_rescue:
                     return (
                         f"👀 **Cycle Transition ({asleep_mins}m asleep) — RESCUE THIS NAP:** "
-                        f"Pause 5m if he stirs; if he stays awake, rock/pat for up to 15m (abort if still awake past 15m; next WW will auto-trim).{feed_after_wake}"
+                        f"Pause 5m if he stirs; if he stays awake, rock/pat for up to 15m (if still awake past 15m, tap **❌ Aborted Nap / Rescue** to auto-trim next WW).{feed_after_wake}"
                     )
                 return (
                     f"👀 **Cycle Transition ({asleep_mins}m asleep) — DO NOT RESCUE:** "
@@ -1392,18 +1393,24 @@ def get_recommendation(
                 return f"🧯 **DE-ESCALATE NOW ({mins_awake}m awake):** Stay on **{m_act}** with zero stimulation until his crying stops.{feed_cmd}{status_tail}"
             return f"🧯 **DE-ESCALATE NOW ({mins_awake}m awake):** Switch immediately to **{best_calm}** until calm.{feed_cmd}{status_tail}"
 
-        if m_tag in WIRED_TAGS:
+        if m_tag in WIRED_TAGS and not aborted_current_ww:
             return (
                 f"🤸 **LOW SLEEP PRESSURE — STRETCH WINDOW (+15m WW → {target_ww}m):** He's sitting up chipper because he isn't tired enough yet. "
                 f"Take him out of the crib, do calm floor play, and restart wind-down at **{target_ww - 10}m** awake.{status_tail}"
             )
 
-        if m_tag == "Fussy / Bored" and mins_awake < target_ww - 15:
+        if (m_tag == "Fussy / Bored" or aborted_current_ww) and mins_awake < target_ww - 15:
             if is_hungry_due:
                 return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Hunger may be driving this fuss—offer a feed before continuing the wake window.{status_tail}"
             if mins_since_diaper and mins_since_diaper >= diaper_fuss_threshold:
                 return f"🧷 **CHANGE DIAPER & WFH STATION SWAP ({mins_awake}m / {target_ww}m WW):** Change his diaper ({mins_since_diaper}m / ~{learned_diaper_gap}m cycle), then rotate stations or use inward carrier until **{target_ww - 10}m** awake.{status_tail}"
-            if m_act in {"Feed / Top-Off", "Diaper Change", "Feed Offered / Refused", "Aborted Crib (5m Reset)"}:
+            if aborted_current_ww or m_act == "Aborted Crib (5m Reset)":
+                at_txt = f" at {aborted_time_str}" if aborted_time_str else ""
+                return (
+                    f"🔄 **ABORTED NAP LOGGED{at_txt} (-10M TRIM → {target_ww}M WW):** "
+                    f"Keep him calmly engaged with **{best_bored}** or inward carrier; start dark wind-down at **{target_ww - 10}m** awake (in **{max(0, target_ww - 10 - mins_awake)}m**).{status_tail}"
+                )
+            if m_act in {"Feed / Top-Off", "Diaper Change", "Feed Offered / Refused"}:
                 return (
                     f"🔄 **RESET LOGGED ({m_act}) — WFH STATION ROTATION UNTIL {target_ww - 10}M AWAKE ({mins_awake}m / {target_ww}m WW):** "
                     f"Swap stations every 5–10m (piano mat, sit-me-up, window) or wear inward-facing in the carrier while working.{status_tail}"
@@ -1543,7 +1550,7 @@ def evaluate_and_send_pushes(
             if should_rescue:
                 send_ntfy_alert(
                     f"Nap #{current_nap_num} Cycle Transition (~{asleep_mins}m)",
-                    "Watch the monitor: if Calvin stirs, pause 5m then rescue/rock up to 15m (abort if still awake past 15m).",
+                    "Watch the monitor: if Calvin stirs, pause 5m then rescue/rock up to 15m (tap Aborted Nap if still awake past 15m).",
                     priority="high",
                     tags="eyes",
                     dedup_key=f"rescue_watch_{anchor_key}"
@@ -1870,6 +1877,7 @@ def render_live_war_room():
     feed_recently_refused = False
     breather_active = False
     aborted_current_ww = False
+    aborted_time_str = None
     aborted_late_nap_today = False
 
     if not active_sleep and last_end_dt and not hist_mood_df.empty:
@@ -1899,6 +1907,7 @@ def render_live_war_room():
             ]
             if not aborted_rows.empty:
                 aborted_current_ww = True
+                aborted_time_str = aborted_rows.iloc[0]["ts_dt"].strftime("%I:%M %p").lstrip("0")
                 if now.hour > 15 or (now.hour == 15 and now.minute >= 15):
                     aborted_late_nap_today = True
 
@@ -1936,9 +1945,9 @@ def render_live_war_room():
     if aborted_late_nap_today and "Bedtime" in target_label and not target_delta:
         target_delta = "3-nap early pivot"
     elif aborted_current_ww and not target_delta and "Sweet Spot" in target_label:
-        target_delta = "-10m failed-rescue trim"
+        target_delta = f"-10m aborted ({aborted_time_str})" if aborted_time_str else "-10m aborted rescue"
 
-    if recent_mood_event is not None and not fatigue_override and not aborted_late_nap_today:
+    if recent_mood_event is not None and not fatigue_override and not aborted_late_nap_today and not aborted_current_ww:
         if recent_mood_event["mood_tag"] in WIRED_TAGS and not is_overnight_hours:
             target_ww += 15
             if not active_sleep and last_end_dt and "Sweet Spot" in target_label:
@@ -2070,6 +2079,7 @@ def render_live_war_room():
                     "Woke Up Earlier (Set Wake Time)",
                     "Fell Asleep Earlier (Start Active Timer)",
                     "Completed Past Nap / Night",
+                    "Log Past Aborted Nap / Rescue",
                     "Log Past Feed Window",
                     "Log Past Diaper Change",
                     "Log New Past Mood / Event",
@@ -2081,13 +2091,47 @@ def render_live_war_room():
             if mode == "Edit or Delete Existing Entry":
                 edit_target = st.segmented_control(
                     "Log type",
-                    ["Mood", "Sleep", "Feed", "Diaper"],
-                    default="Mood",
+                    ["Aborted", "Sleep", "Feed", "Diaper", "Mood"],
+                    default="Aborted",
                     selection_mode="single",
                     label_visibility="collapsed"
-                ) or "Mood"
+                ) or "Aborted"
 
-                if edit_target == "Mood":
+                if edit_target == "Aborted":
+                    if not hist_mood_df.empty:
+                        recent_ab = hist_mood_df[
+                            (hist_mood_df["ts_dt"] >= cycle_start)
+                            & (hist_mood_df["action_taken"].fillna("").str.strip() == "Aborted Crib (5m Reset)")
+                        ].copy()
+                        if not recent_ab.empty:
+                            ab_options = {
+                                f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — Aborted Nap ({row['logged_by']})": row
+                                for _, row in recent_ab.iterrows()
+                            }
+                            sel_ab_label = st.selectbox("Select aborted nap entry", list(ab_options.keys()))
+                            sel_ab = ab_options[sel_ab_label]
+                            new_ab_time = st.time_input("Official abort time", value=sel_ab["ts_dt"].time(), step=60, key="edit_ab_time")
+
+                            ab1, ab2 = st.columns(2)
+                            if ab1.button("💾 Update", use_container_width=True, type="primary"):
+                                upd_dt = resolve_mobile_time(new_ab_time, now)
+                                upd_awake = get_mins_awake_at(upd_dt, hist_sleep_df)
+                                db.table("mood_logs").update({
+                                    "timestamp": upd_dt.isoformat(),
+                                    "mood_tag": "Fussy / Bored",
+                                    "mins_awake": upd_awake,
+                                    "action_taken": "Aborted Crib (5m Reset)"
+                                }).eq("id", int(sel_ab["id"])).execute()
+                                st.rerun()
+                            if ab2.button("🗑️ Delete", use_container_width=True):
+                                db.table("mood_logs").delete().eq("id", int(sel_ab["id"])).execute()
+                                st.rerun()
+                        else:
+                            st.caption("No aborted naps in the last 24h.")
+                    else:
+                        st.caption("No aborted naps available.")
+
+                elif edit_target == "Mood":
                     if not hist_mood_df.empty:
                         recent_m = hist_mood_df[hist_mood_df["ts_dt"] >= cycle_start].copy()
                         if not recent_m.empty:
@@ -2229,6 +2273,20 @@ def render_live_war_room():
                             st.caption("No completed sleeps in the last 24h.")
                     else:
                         st.caption("No sleep entries available.")
+
+            elif mode == "Log Past Aborted Nap / Rescue":
+                past_ab_t = st.time_input("Time nap/rescue was aborted", value=(now - timedelta(minutes=10)).time(), step=60)
+                if st.button("Save Aborted Nap Time", use_container_width=True, type="primary"):
+                    ab_dt = resolve_mobile_time(past_ab_t, now)
+                    calc_awake = get_mins_awake_at(ab_dt, hist_sleep_df)
+                    db.table("mood_logs").insert({
+                        "timestamp": ab_dt.isoformat(),
+                        "mood_tag": "Fussy / Bored",
+                        "mins_awake": calc_awake,
+                        "logged_by": parent,
+                        "action_taken": "Aborted Crib (5m Reset)"
+                    }).execute()
+                    st.rerun()
 
             elif mode == "Log Past Diaper Change":
                 past_d_t = st.time_input("Time of diaper change", value=(now - timedelta(minutes=10)).time(), step=60)
@@ -2383,7 +2441,8 @@ def render_live_war_room():
         mins_until_feed, mins_until_diaper, feed_after_bedtime, bedtime_feed_time_str,
         bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
         ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check,
-        feed_recently_refused, breather_active, aborted_late_nap_today, live_night_sleep_mins, day_cap
+        feed_recently_refused, breather_active, aborted_late_nap_today, aborted_current_ww,
+        aborted_time_str, live_night_sleep_mins, day_cap
     ))
 
     debt_tag = " • Short-night -10m WW trim" if sleep_debt_trim > 0 else ""
@@ -2459,11 +2518,39 @@ def render_live_war_room():
                 st.rerun()
             if can_rescue_last_nap:
                 nap_start_str = datetime.fromisoformat(last_wake["start_time"]).astimezone(TZ).strftime("%I:%M %p").lstrip("0")
-                if st.button(f"🔄 Rescue / Reopen {nap_start_str} Nap", use_container_width=True):
+                r_col1, r_col2 = st.columns(2)
+                if r_col1.button(f"🔄 Rescue {nap_start_str}", use_container_width=True):
                     db.table("sleep_logs").update({
                         "end_time": None,
                         "rescued": True
                     }).eq("id", last_wake["id"]).execute()
+                    st.rerun()
+                ab_label = f"✅ Aborted ({aborted_time_str})" if aborted_current_ww else "❌ Aborted Nap"
+                if r_col2.button(ab_label, use_container_width=True, disabled=aborted_current_ww):
+                    db.table("mood_logs").insert({
+                        "timestamp": now.isoformat(),
+                        "mood_tag": "Fussy / Bored",
+                        "mins_awake": mins_awake,
+                        "logged_by": parent,
+                        "action_taken": "Aborted Crib (5m Reset)"
+                    }).execute()
+                    partner = "Ashley" if parent == "Daniel" else "Daniel"
+                    send_ntfy_alert(
+                        f"Aborted Nap Logged ({now.strftime('%I:%M %p').lstrip('0')})",
+                        f"{parent} aborted nap/rescue at {mins_awake}m awake — next wake window trimmed by 10m.",
+                        priority="default",
+                        tags="x"
+                    )
+                    st.rerun()
+            elif not is_overnight_hours and not aborted_current_ww and mins_awake >= 60:
+                if st.button("❌ Aborted Nap Attempt", use_container_width=True):
+                    db.table("mood_logs").insert({
+                        "timestamp": now.isoformat(),
+                        "mood_tag": "Fussy / Bored",
+                        "mins_awake": mins_awake,
+                        "logged_by": parent,
+                        "action_taken": "Aborted Crib (5m Reset)"
+                    }).execute()
                     st.rerun()
             if morning_wake_str == "Not logged" and 6 <= now.hour < 12:
                 if st.button("☀️ Morning Wake-Up Now", use_container_width=True):
