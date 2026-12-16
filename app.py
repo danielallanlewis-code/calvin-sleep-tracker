@@ -339,11 +339,11 @@ def resolve_mobile_time(t_val, now_dt):
         dt -= timedelta(days=1)
     return dt
 
-# --- AUTO-CLASSIFY FEED BY WINDOW DURATION & TIME OF DAY ---
-def classify_feed(start_dt, end_dt, learned_full_mins=10, is_overnight=False):
+# --- AUTO-CLASSIFY FEED CALIBRATED FOR FAST LETDOWN (≥4m = FULL FEED) ---
+def classify_feed(start_dt, end_dt, learned_full_mins=4, is_overnight=False):
     dur_mins = max(1, int(round((end_dt - start_dt).total_seconds() / 60)))
     if is_overnight or start_dt.hour < 7:
-        if dur_mins < 6:
+        if dur_mins <= 3:
             return "Night Comfort / Snack", dur_mins
         return "Night Feed", dur_mins
     if dur_mins >= learned_full_mins:
@@ -802,7 +802,7 @@ def build_evening_daytime_debrief(
         )
 
     tonight_plan.append(
-        f"**Three-Tier Overnight Wake Plan (5:30 PM – 7:00 AM):** Soothe ≤45m false starts in pitch darkness only; at **100–{learned_night_feed_gap - 1}m** since last feed try 3–5m dark soothing first with nurse fallback if escalating; at **≥{learned_night_feed_gap}m** nurse immediately in the dark."
+        f"**Three-Tier Overnight Wake Plan (5:30 PM – 7:00 AM):** Soothe ≤45m false starts in pitch darkness only; at **100–{learned_night_feed_gap - 1}m** since last feed try 3–5m dark soothing first with nurse fallback if escalating; at **≥{learned_night_feed_gap}m** nurse immediately in the dark (unlatch around 5–6m once active swallowing slows)."
     )
 
     window_label = f"{day_start.strftime('%b %d')} 7:00 AM – 5:30 PM"
@@ -863,9 +863,9 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
             gap = (curr_f["start_dt"] - prev_f["end_dt"]).total_seconds() / 60
             if 60 <= gap <= 360:
                 if prev_f["feed_type"] not in {"Night Feed", "Night Comfort / Snack"} and (7 <= prev_f["end_dt"].hour < 21):
-                    if prev_f["feed_type"] == "Full Feed":
+                    if prev_f["feed_type"] == "Full Feed" or prev_f["dur"] >= 4:
                         day_gaps.append(gap)
-                elif prev_f["feed_type"] == "Night Feed":
+                elif prev_f["feed_type"] == "Night Feed" or prev_f["dur"] >= 4:
                     night_gaps.append(gap)
 
         if len(day_gaps) >= 3:
@@ -1310,12 +1310,22 @@ def get_recommendation(
         f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
         feeding_mins = max(0, int((now - f_start).total_seconds() / 60))
         auto_label = (
-            ("Night Comfort / Snack" if feeding_mins < 6 else "Night Feed")
+            ("Night Comfort / Snack" if feeding_mins <= 3 else "Night Feed")
             if is_overnight_hours
-            else ("Full Feed" if feeding_mins >= 10 else "Top-Off / Snack")
+            else ("Full Feed" if feeding_mins >= 4 else "Top-Off / Snack")
         )
         poop_note = " • 💩 **Check diaper right after feed (change immediately if dirty)**" if (not is_overnight_hours and post_feed_poop_check) else ""
-        return f"🍼 **Feeding Active ({feeding_mins}m):** Tracking as **{auto_label}**. Tap **Finish Feed** when he unlatches.{poop_note}"
+        if feeding_mins >= 6:
+            return (
+                f"🛑 **UNLATCH CHECK ({feeding_mins}m — {auto_label}):** Calvin pulls 3–4 oz in 4–5m—if active swallowing has slowed, "
+                f"unlatch gently now so he doesn't pacify to sleep on the breast, then tap **Finish Feed**.{poop_note}"
+            )
+        if 4 <= feeding_mins <= 5:
+            return (
+                f"✅ **Full Feed Volume Reached ({feeding_mins}m):** Watch swallowing—unlatch around 5–6m before comfort-suckling starts, "
+                f"then tap **Finish Feed**.{poop_note}"
+            )
+        return f"🍼 **Feeding Active ({feeding_mins}m):** Fast-letdown full feed typically finishes around **4–5m**. Tap **Finish Feed** when done.{poop_note}"
 
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
@@ -1331,12 +1341,13 @@ def get_recommendation(
                 return f"⏰ **WAKE HIM NOW (N3 Cutoff):** End Nap #3 now (90m / 3:45 PM cap) so bedtime stays locked in.{feed_after_wake}"
             if total_day_mins + asleep_mins >= (day_cap - 5):
                 return f"🛑 **WAKE HIM NOW:** Total day sleep hit ~{fmt_hm(day_cap)}. Wake him gently now to prevent a split night.{feed_after_wake}"
+
+            should_rescue = (
+                ((current_nap_num <= 2) or (current_nap_num == 3 and total_day_mins < 95))
+                and (total_day_mins < 135)
+                and (now.hour < 15 or (now.hour == 15 and now.minute < 30))
+            )
             if 18 <= asleep_mins <= 35:
-                should_rescue = (
-                    ((current_nap_num <= 2) or (current_nap_num == 3 and total_day_mins < 95))
-                    and (total_day_mins < 135)
-                    and (now.hour < 15 or (now.hour == 15 and now.minute < 30))
-                )
                 if should_rescue:
                     return (
                         f"👀 **Cycle Transition ({asleep_mins}m asleep) — RESCUE THIS NAP:** "
@@ -1347,7 +1358,12 @@ def get_recommendation(
                     f"Let him wake naturally on this late nap; bedtime will auto-trim if this nap stays under 45m.{feed_after_wake}"
                 )
             cap_note = "uncapped up to 120m" if current_nap_num in (1, 2) else "capped at 3:45 PM / 90m"
-            return f"💤 **Nap #{current_nap_num} Running ({asleep_mins}m):** Leave him undisturbed ({cap_note}).{feed_after_wake}"
+            checkpoint_note = ""
+            if asleep_mins < 18 and should_rescue:
+                cp_dt = start_dt + timedelta(minutes=20)
+                cp_str = cp_dt.strftime("%I:%M %p").lstrip("0")
+                checkpoint_note = f" • 🎯 **Cycle checkpoint at {cp_str} (in {20 - asleep_mins}m)**"
+            return f"💤 **Nap #{current_nap_num} Running ({asleep_mins}m):** Leave him undisturbed ({cap_note}).{checkpoint_note}{feed_after_wake}"
         else:
             total_hrs_asleep = round(max(asleep_mins, live_night_sleep_mins) / 60, 1)
             night_feed_note = f" • 100m soothe-check / {hunger_threshold}m nurse gate (**{next_feed_str}**)" if next_feed_str not in ("Log feed", "Feeding", "Due Now") else ""
@@ -1390,16 +1406,16 @@ def get_recommendation(
             gap_disp = f"{mins_since_feed}m" if mins_since_feed is not None else "2.5h+"
             return (
                 f"🍼 **Tier 3 — Night Hunger Window ({gap_disp} / {hunger_threshold}m): Feed Immediately in Dark:** "
-                f"Skip prolonged soothing—nurse in pitch darkness now to prevent a cortisol spike and ease gas/belly discomfort."
+                f"Nurse in pitch darkness now and unlatch gently around **5–6m** once active swallowing slows so he doesn't pacify to sleep."
             )
         if mins_since_feed >= 100:
             return (
                 f"🩺 **Tier 2 — Diagnostic Check ({mins_since_feed}m since feed): Soothe 5m → Nurse Fallback:** "
-                f"Try 3–5 minutes of dark rocking/shushing first. If he resists or escalates, take him straight to Ashley to nurse before a cortisol screech."
+                f"Try 3–5 minutes of dark rocking/shushing first. If he resists or escalates, take him straight to Ashley to nurse (unlatch around 5–6m once swallowing slows)."
             )
         return (
             f"🌙 **Tier 1B — Cycle Transition ({mins_since_feed}m since feed): Dark Soothe First:** "
-            f"Bridge the sleep cycle in total darkness for 5–7 minutes. Offer a comfort nurse only if he stays wide awake and escalates past 7 minutes."
+            f"Bridge the sleep cycle in total darkness for 5–7 minutes. Offer a quick comfort nurse only if he stays wide awake and escalates past 7 minutes."
         )
 
     # --- DAYTIME STATUS FOOTER ---
@@ -1464,7 +1480,7 @@ def get_recommendation(
             )
         needs_bed_diaper = (mins_since_diaper is not None) and (mins_since_diaper >= 45)
         diaper_cmd = " put on an overnight diaper," if needs_bed_diaper else ""
-        feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " offer his bedtime feed,"
+        feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " offer his bedtime feed (unlatch around 5–6m),"
         return (
             f"🛏️ **START EARLY 3-NAP BEDTIME NOW ({mins_awake}m awake):** "
             f"Nap #4 was skipped—finish bath,{diaper_cmd}{feed_routine_cmd} and put him down for night sleep now.{status_tail}"
@@ -1518,8 +1534,8 @@ def get_recommendation(
             return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW • {pace_label}):** Start bath/wind-down in **{target_ww - 15 - mins_awake}m** (anchored for ~7:00 AM wake-up).{feed_cmd}{status_tail}"
         needs_bed_diaper = (mins_since_diaper is not None) and (mins_since_diaper >= 45)
         diaper_cmd = " put on a fresh overnight diaper," if needs_bed_diaper else ""
-        feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " offer a bedtime feed,"
-        return f"🛏️ **START BEDTIME ROUTINE NOW ({mins_awake}m awake):** Finish bath,{diaper_cmd}{feed_routine_cmd} and move into dark wind-down now (do not wake once asleep).{status_tail}"
+        feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " offer his bedtime feed (unlatch around 5–6m once swallowing slows),"
+        return f"🛏️ **START BEDTIME ROUTINE NOW ({mins_awake}m awake):** Finish bath,{diaper_cmd}{feed_routine_cmd} and put down calm/drowsy in dark wind-down now.{status_tail}"
 
     if "Catnap Bridge" in pace_label:
         if is_hungry_due:
@@ -1720,7 +1736,7 @@ def evaluate_and_send_pushes(
         elif bedtime_feed_time_str and is_final_stretch and (target_ww - 20 <= mins_awake <= target_ww - 12):
             send_ntfy_alert(
                 "Bedtime Feed Window Now",
-                f"Offer bedtime feed now (~{bedtime_feed_time_str}) as part of wind-down (do not wake once asleep).",
+                f"Offer bedtime feed now (~{bedtime_feed_time_str}) as part of wind-down (unlatch around 5–6m).",
                 priority="default",
                 tags="baby_bottle",
                 dedup_key=f"bed_feed_{anchor_key}"
@@ -1877,10 +1893,11 @@ def render_live_war_room():
 
     mins_since_feed = None
     last_feed_type = None
+    last_feed_dur = 0
     last_feed_start_dt = None
     last_feed_end_dt = None
     last_feed_str = "Not logged"
-    learned_full_mins = 10
+    learned_full_mins = 4
     cycle_feed_count = 0
     cycle_feed_mins = 0
 
@@ -1889,17 +1906,13 @@ def render_live_war_room():
         hist_feed_df["end_dt"] = pd.to_datetime(hist_feed_df["end_time"], format="ISO8601", utc=True).dt.tz_convert(TZ)
         hist_feed_df["dur"] = (hist_feed_df["end_dt"] - hist_feed_df["start_dt"]).dt.total_seconds() / 60
 
-        day_feeds_only = hist_feed_df[~hist_feed_df["feed_type"].isin(["Night Feed", "Night Comfort / Snack"])]
-        if len(day_feeds_only) >= 4:
-            med_feed = int(day_feeds_only["dur"].median())
-            learned_full_mins = max(8, min(18, med_feed))
-
         latest_feed = hist_feed_df.iloc[0]
         last_feed_start_dt = latest_feed["start_dt"]
         last_feed_end_dt = latest_feed["end_dt"]
+        last_feed_dur = int(round(latest_feed["dur"]))
         mins_since_feed = max(0, int((now - last_feed_end_dt).total_seconds() / 60))
-        last_feed_type = latest_feed["feed_type"]
-        last_feed_str = f"{mins_since_feed}m ago ({last_feed_type}, {int(round(latest_feed['dur']))}m)"
+        last_feed_type = "Full Feed" if (last_feed_dur >= 4 and latest_feed["feed_type"] == "Top-Off / Snack") else latest_feed["feed_type"]
+        last_feed_str = f"{mins_since_feed}m ago ({last_feed_type}, {last_feed_dur}m)"
 
         cycle_feeds = hist_feed_df[hist_feed_df["end_dt"] >= cycle_start]
         cycle_feed_count = len(cycle_feeds)
@@ -2061,9 +2074,9 @@ def render_live_war_room():
                 target_val = "Now"
                 target_delta = "Wind down now"
 
-    if last_feed_type == "Night Comfort / Snack":
+    if last_feed_type == "Night Comfort / Snack" or (is_overnight_hours and 0 < last_feed_dur <= 3):
         hunger_threshold = 45
-    elif last_feed_type == "Top-Off / Snack":
+    elif last_feed_type == "Top-Off / Snack" or (not is_overnight_hours and 0 < last_feed_dur <= 3):
         hunger_threshold = max(85, int(learned_day_feed_gap * 0.72))
     else:
         hunger_threshold = learned_night_feed_gap if is_overnight_hours else learned_day_feed_gap
