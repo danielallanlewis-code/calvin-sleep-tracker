@@ -78,6 +78,13 @@ DAYTIME_BOREDOM_ACTIONS = {
     "Outside / Fresh Air Reset",
     "Carrier / Motion Rocking"
 }
+CALMING_SOOTHE_ACTIONS = {
+    "Dark Room / Fan Wind-Down",
+    "Carrier / Motion Rocking",
+    "Outside / Fresh Air Reset",
+    "Car Ride / Errands",
+    "Early Wind-Down / Bedtime Reading"
+}
 ACTIVE_RESET_ACTIONS = DAYTIME_BOREDOM_ACTIONS | {"Car Ride / Errands", "Early Wind-Down / Bedtime Reading"}
 
 def normalize_action(act_str):
@@ -783,7 +790,7 @@ def build_evening_daytime_debrief(
             d_aborted_cnt = int((d_moods["action_taken"].fillna("").str.strip() == "Aborted Crib (5m Reset)").sum())
 
     tonight_plan = []
-    bed_display = target_val if ("Final Stretch" in pace_label or "Bedtime" in pace_label) else ("6:30 PM – 7:00 PM" if sleep_debt_trim > 0 else "6:45 PM – 7:15 PM")
+    bed_display = target_val if ("Final Stretch" in pace_label or "Bedtime" in pace_label) else ("6:15 PM – 6:45 PM" if sleep_debt_trim > 0 else "6:30 PM – 7:15 PM")
     if d_aborted_cnt >= 1 and d_nap_count == 3:
         tonight_plan.append(
             f"**3-Nap Early Bedtime Pivot Active ({d_aborted_cnt}x Aborted Nap):** Skipping Nap #4 today—aim for an early bedtime around **{bed_display}** with calm, dark wind-down (**{best_calm_act}**) to prevent overtiredness."
@@ -1114,7 +1121,10 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
                 })
 
             stats_df = pd.DataFrame(action_stats).sort_values(by=["_sleep_score", "Uses"], ascending=False)
-            calm_candidates = valid_m[valid_m["mood_tag"] == "Cortisol Screech"]["norm_action"].tolist()
+            calm_candidates = [
+                a for a in valid_m[valid_m["mood_tag"] == "Cortisol Screech"]["norm_action"].tolist()
+                if a in CALMING_SOOTHE_ACTIONS
+            ]
             if calm_candidates:
                 best_calm_row = stats_df[stats_df["Action"].isin(calm_candidates)]
                 if not best_calm_row.empty:
@@ -1174,7 +1184,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
         transition_metrics, feed_nap_scatter, personal_awake_goal
     )
 
-# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (ACROSS-THE-BOARD SCALED SHORT-NAP TRIMS) ---
+# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (MICRO-BRIDGE PROTECTION + SCALED TRIMS) ---
 def evaluate_day_trajectory(
     active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins,
     last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now,
@@ -1199,9 +1209,9 @@ def evaluate_day_trajectory(
         if active_sleep["sleep_type"] == "Nap":
             rem_budget = max(20, day_cap - total_day_mins)
             if naps_today_count >= 3 or now.hour >= 16:
-                max_cap = min(25, max(15, rem_budget))
+                max_cap = min(20 if sleep_debt_trim > 0 else 25, max(15, rem_budget))
                 cap_time = start_dt + timedelta(minutes=max_cap)
-                pace = "4-Nap Bridge (25m Cap)"
+                pace = f"4-Nap Bridge ({max_cap}m Cap)"
             elif naps_today_count in (0, 1):
                 max_cap = min(120, rem_budget)
                 cap_time = start_dt + timedelta(minutes=max_cap)
@@ -1233,8 +1243,21 @@ def evaluate_day_trajectory(
     ideal_nap_dt = last_end_dt + timedelta(minutes=base_ww)
     rem_budget = max(0, day_cap - total_day_mins)
 
+    earliest_bed_guard = now.replace(hour=18, minute=15 if sleep_debt_trim > 0 else 30, second=0, microsecond=0)
+    gap_to_earliest_bed = int((earliest_bed_guard - last_end_dt).total_seconds() / 60)
+
+    # Keep a 15-20m micro-bridge catnap open up to 4:15 PM if skipping N4 would force a >195m wake stretch to 6:15 PM bedtime
+    needs_micro_bridge = (
+        naps_today_count == 3
+        and not aborted_late_nap_today
+        and gap_to_earliest_bed > 195
+        and rem_budget >= 15
+        and (now.hour < 16 or (now.hour == 16 and now.minute <= 15))
+    )
+
     natural_3nap_complete = (
         naps_today_count == 3
+        and not needs_micro_bridge
         and (
             total_day_mins >= 120
             or (last_end_dt.hour > 15 or (last_end_dt.hour == 15 and last_end_dt.minute >= 15))
@@ -1246,17 +1269,17 @@ def evaluate_day_trajectory(
         naps_today_count == 3
         and not aborted_late_nap_today
         and not natural_3nap_complete
-        and day_awake_mins < 420
-        and rem_budget >= 20
+        and (day_awake_mins < 420 or needs_micro_bridge)
+        and rem_budget >= 15
     )
-    cutoff_dt = now.replace(hour=17, minute=15, second=0, microsecond=0) if allow_late_bridge else now.replace(hour=15, minute=45, second=0, microsecond=0)
+    cutoff_dt = now.replace(hour=16, minute=35, second=0, microsecond=0) if allow_late_bridge else now.replace(hour=15, minute=45, second=0, microsecond=0)
 
     if (
         aborted_late_nap_today
         or natural_3nap_complete
         or ideal_nap_dt >= cutoff_dt
         or now >= cutoff_dt
-        or rem_budget < 20
+        or rem_budget < 15
         or naps_today_count >= 4
     ):
         bed_ww = slot_targets["bed"]
@@ -1281,6 +1304,12 @@ def evaluate_day_trajectory(
         pace_label = f"{naps_today_count}-Nap Day (Final Stretch{trim_label})"
         return effective_bed_ww, "Target Bedtime", proj_bed.strftime("%I:%M %p").lstrip("0"), pace_label, proj_bed
 
+    if needs_micro_bridge:
+        latest_bridge_dt = now.replace(hour=16, minute=15, second=0, microsecond=0)
+        if ideal_nap_dt > latest_bridge_dt:
+            ideal_nap_dt = latest_bridge_dt
+            base_ww = max(95, int((ideal_nap_dt - last_end_dt).total_seconds() / 60))
+
     total_midday_adj = midday_short_trim + rescue_fail_trim
     adj_tag = f" ({total_midday_adj}m trim)" if total_midday_adj < 0 else ""
 
@@ -1289,7 +1318,7 @@ def evaluate_day_trajectory(
     elif naps_today_count == 2:
         base_pace = "3-Nap Day" if total_day_mins >= 95 else "4-Nap Bridge Day"
     else:
-        base_pace = "4-Nap Catnap Bridge"
+        base_pace = "4-Nap Micro-Bridge (15–20m Cap)" if needs_micro_bridge else "4-Nap Catnap Bridge"
     pace_label = f"{base_pace}{adj_tag}"
 
     return base_ww, f"Sweet Spot N{next_nap_num}", ideal_nap_dt.strftime("%I:%M %p").lstrip("0"), pace_label, ideal_nap_dt
@@ -1333,8 +1362,8 @@ def get_recommendation(
         if active_sleep["sleep_type"] == "Nap":
             current_nap_num = naps_today_count + 1
             feed_after_wake = " • **Offer feed upon waking**" if (mins_until_feed is not None and mins_until_feed <= 45) else (f" • Next feed: **{next_feed_str}**" if next_feed_str not in ("Log feed", "Feeding") else "")
-            if current_nap_num >= 4 and asleep_mins >= 25:
-                return f"⏰ **WAKE HIM NOW (25m Bridge Cap):** End this 4th catnap now so he builds bedtime sleep pressure.{feed_after_wake}"
+            if current_nap_num >= 4 and asleep_mins >= 20:
+                return f"⏰ **WAKE HIM NOW (20m Bridge Cap):** End this 4th catnap now so bedtime stays locked around 6:30–7:00 PM.{feed_after_wake}"
             if current_nap_num in (1, 2) and asleep_mins >= 120:
                 return f"⏰ **WAKE HIM NOW (120m Morning Cap):** Nap #{current_nap_num} hit 2 full hours. Wake gently to leave budget for afternoon sleep.{feed_after_wake}"
             if current_nap_num == 3 and (asleep_mins >= 90 or (now.hour == 15 and now.minute >= 45) or now.hour >= 16):
@@ -1357,7 +1386,7 @@ def get_recommendation(
                     f"👀 **Cycle Transition ({asleep_mins}m asleep) — DO NOT RESCUE:** "
                     f"Let him wake naturally on this late nap; bedtime will auto-trim if this nap stays under 45m.{feed_after_wake}"
                 )
-            cap_note = "uncapped up to 120m" if current_nap_num in (1, 2) else "capped at 3:45 PM / 90m"
+            cap_note = "uncapped up to 120m" if current_nap_num in (1, 2) else ("capped at 20m" if current_nap_num >= 4 else "capped at 3:45 PM / 90m")
             checkpoint_note = ""
             if asleep_mins < 18 and should_rescue:
                 cp_dt = start_dt + timedelta(minutes=20)
@@ -1489,15 +1518,12 @@ def get_recommendation(
     if recent_mood is not None:
         m_tag = recent_mood["mood_tag"]
         m_act = normalize_action(recent_mood.get("action_taken", ""))
+        calm_to_use = m_act if m_act in CALMING_SOOTHE_ACTIONS else best_calm
         if m_tag == "Cortisol Screech":
             feed_cmd = f" Offer a feed right after he calms ({mins_since_feed}m since last feed)." if is_hungry_due else ""
             if mins_awake >= 75:
-                if m_act == best_calm:
-                    return f"🧯 **ABORT SCHEDULE — PUT DOWN NOW ({mins_awake}m awake):** Stay on **{m_act}** in the dark until he settles into sleep.{feed_cmd}{status_tail}"
-                return f"🧯 **ABORT SCHEDULE — PUT DOWN NOW ({mins_awake}m awake):** Switch to **{best_calm}** and settle him for sleep now.{feed_cmd}{status_tail}"
-            if m_act == best_calm:
-                return f"🧯 **DE-ESCALATE NOW ({mins_awake}m awake):** Stay on **{m_act}** with zero stimulation until his crying stops.{feed_cmd}{status_tail}"
-            return f"🧯 **DE-ESCALATE NOW ({mins_awake}m awake):** Switch immediately to **{best_calm}** until calm.{feed_cmd}{status_tail}"
+                return f"🧯 **ABORT SCHEDULE — PUT DOWN NOW ({mins_awake}m awake):** Switch to **{calm_to_use}** in the dark and settle him for sleep now.{feed_cmd}{status_tail}"
+            return f"🧯 **DE-ESCALATE NOW ({mins_awake}m awake):** Switch immediately to **{calm_to_use}** with zero stimulation until his crying stops.{feed_cmd}{status_tail}"
 
         if m_tag in WIRED_TAGS and not aborted_current_ww:
             return (
@@ -1537,13 +1563,14 @@ def get_recommendation(
         feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " offer his bedtime feed (unlatch around 5–6m once swallowing slows),"
         return f"🛏️ **START BEDTIME ROUTINE NOW ({mins_awake}m awake):** Finish bath,{diaper_cmd}{feed_routine_cmd} and put down calm/drowsy in dark wind-down now.{status_tail}"
 
-    if "Catnap Bridge" in pace_label:
+    if "Micro-Bridge" in pace_label or "Catnap Bridge" in pace_label:
+        cap_txt = "15–20m" if "Micro-Bridge" in pace_label else "20–25m"
         if is_hungry_due:
-            return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Offer a feed now before starting his 4th bridge catnap wind-down in **{max(0, target_ww - 10 - mins_awake)}m**.{status_tail}"
+            return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Offer a feed now before starting his {cap_txt} bridge catnap wind-down in **{max(0, target_ww - 10 - mins_awake)}m**.{status_tail}"
         if mins_awake < target_ww - 10:
-            return f"🌉 **4-NAP BRIDGE MODE ({mins_awake}m / {target_ww}m WW):** Start a quick 20–25m bridge catnap wind-down in **{target_ww - 10 - mins_awake}m** so he makes it to a 6:30–7:30 PM bedtime.{status_tail}"
+            return f"🌉 **4-NAP MICRO-BRIDGE ({mins_awake}m / {target_ww}m WW):** Start a quick {cap_txt} bridge catnap wind-down in **{target_ww - 10 - mins_awake}m** to prevent an overtired spiral and protect a 6:30–7:00 PM bedtime.{status_tail}"
         diaper_cmd = " Change diaper first, then put" if diaper_due else " Put"
-        return f"🎯 **START BRIDGE CATNAP NOW ({mins_awake}m awake):**{diaper_cmd} him down now and cap this 4th nap at **25 mins** to protect bedtime.{status_tail}"
+        return f"🎯 **START MICRO-BRIDGE CATNAP NOW ({mins_awake}m awake):**{diaper_cmd} him down now (carrier/stroller/crib) and wake gently at **{cap_txt}** so bedtime stays anchored.{status_tail}"
 
     if is_hungry_due and mins_awake >= target_ww - 30:
         return (
@@ -1616,10 +1643,10 @@ def evaluate_and_send_pushes(
         asleep_mins = max(0, int((now - start_dt).total_seconds() / 60))
         current_nap_num = naps_today_count + 1
 
-        if current_nap_num >= 4 and asleep_mins >= 25:
+        if current_nap_num >= 4 and asleep_mins >= 20:
             send_ntfy_alert(
-                "Wake Calvin Now (25m Bridge Cap)",
-                f"Nap #{current_nap_num} hit 25m. Wake him gently now so he builds bedtime sleep pressure.",
+                "Wake Calvin Now (20m Bridge Cap)",
+                f"Nap #{current_nap_num} hit 20m. Wake him gently now so bedtime stays anchored.",
                 priority="high",
                 tags="alarm_clock",
                 dedup_key=f"cap_bridge_{anchor_key}"
