@@ -1250,7 +1250,7 @@ def get_recommendation(
                 if should_rescue:
                     return (
                         f"👀 **Cycle Transition ({asleep_mins}m asleep) — RESCUE THIS NAP:** "
-                        f"Pause 5m if he stirs; if he stays awake, rock/pat for up to 15m (if still awake past 15m, tap **❌ Aborted Nap / Rescue** to auto-trim next WW).{feed_after_wake}"
+                        f"Pause 5m if he stirs; if he stays awake, rock/pat for up to 15m (if still awake past 15m, tap **❌ Aborted Nap** to auto-trim next WW).{feed_after_wake}"
                     )
                 return (
                     f"👀 **Cycle Transition ({asleep_mins}m asleep) — DO NOT RESCUE:** "
@@ -1460,7 +1460,7 @@ def get_recommendation(
 
     if target_ww - 10 <= mins_awake <= target_ww + 5:
         diaper_cmd = " Change diaper first, then go" if (diaper_due or post_feed_poop_check) else " Go"
-        return f"🎯 **START WIND-DOWN NOW ({mins_awake}m awake):**{diaper_cmd} straight into your 10-min dark room routine. If he sits up chipper or fights sleep, log **Wired / Fighting Sleep** to add +15m.{status_tail}"
+        return f"🎯 **START WIND-DOWN NOW ({mins_awake}m awake):**{diaper_cmd} straight into your 10-min dark room routine. If he sits up chipper, tap **🤸 Wired / Fighting** to add +15m.{status_tail}"
 
     return f"🚨 **OVERTIRED — SETTLE IMMEDIATELY ({mins_awake}m awake):** Past {target_ww}m window. Use **{best_calm}** or motion rocking right now.{status_tail}"
 
@@ -2497,7 +2497,7 @@ def render_live_war_room():
         for plan_line in e_debrief["tonight_plan"]:
             st.markdown(f"  - {plan_line}")
 
-    # --- 1-TAP LIVE LOGGING (NATIVE PILL CONTROLS) ---
+    # --- 1-TAP LIVE LOGGING (SLEEP / FEED / DIAPER LEFT • ZERO-DROPDOWN MOOD & RESET RIGHT) ---
     col_a, col_b = st.columns(2)
     with col_a:
         if not active_sleep:
@@ -2534,7 +2534,6 @@ def render_live_war_room():
                         "logged_by": parent,
                         "action_taken": "Aborted Crib (5m Reset)"
                     }).execute()
-                    partner = "Ashley" if parent == "Daniel" else "Daniel"
                     send_ntfy_alert(
                         f"Aborted Nap Logged ({now.strftime('%I:%M %p').lstrip('0')})",
                         f"{parent} aborted nap/rescue at {mins_awake}m awake — next wake window trimmed by 10m.",
@@ -2614,31 +2613,105 @@ def render_live_war_room():
             }).execute()
             st.rerun()
 
+    # --- ZERO-DROPDOWN 1-TAP MOOD & RESET PANEL ---
     with col_b:
-        mood = st.selectbox("Mood / Event", MOOD_OPTIONS)
-        action = st.selectbox(
-            "Action taken (select or type custom)",
-            STANDARD_ACTIONS,
-            index=0,
-            accept_new_options=True
-        )
-        if st.button("📌 Log Mood Event", use_container_width=True):
+        st.caption("**1-Tap Mood / Situation**")
+        m_row1_l, m_row1_r = st.columns(2)
+        fussy_btn_label = f"😫 Fussy / Bored ({ww_fussy_count})" if ww_fussy_count > 0 else "😫 Fussy / Bored"
+        if m_row1_l.button(fussy_btn_label, use_container_width=True):
             db.table("mood_logs").insert({
                 "timestamp": now.isoformat(),
-                "mood_tag": mood,
+                "mood_tag": "Fussy / Bored",
                 "mins_awake": mins_awake,
                 "logged_by": parent,
-                "action_taken": action
+                "action_taken": best_bored_act
             }).execute()
-            if action == "Crib Pause / Parent Breather (3–5m)" or mood == "Cortisol Screech":
-                partner = "Ashley" if parent == "Daniel" else "Daniel"
-                send_ntfy_alert(
-                    f"Heads-Up for {partner} ({mood})",
-                    f"{parent} logged '{mood}' ({action}) at {mins_awake}m awake.",
-                    priority="high",
-                    tags="sos"
-                )
             st.rerun()
+
+        if m_row1_r.button("🤸 Wired (+15m WW)", use_container_width=True):
+            db.table("mood_logs").insert({
+                "timestamp": now.isoformat(),
+                "mood_tag": "Wired / Fighting Sleep",
+                "mins_awake": mins_awake,
+                "logged_by": parent,
+                "action_taken": "New Room / Toy Switch"
+            }).execute()
+            st.rerun()
+
+        m_row2_l, m_row2_r = st.columns(2)
+        if m_row2_l.button("🚨 Cortisol Screech", use_container_width=True):
+            db.table("mood_logs").insert({
+                "timestamp": now.isoformat(),
+                "mood_tag": "Cortisol Screech",
+                "mins_awake": mins_awake,
+                "logged_by": parent,
+                "action_taken": best_calm_act
+            }).execute()
+            partner = "Ashley" if parent == "Daniel" else "Daniel"
+            send_ntfy_alert(
+                f"Heads-Up for {partner} (Cortisol Screech)",
+                f"{parent} logged Cortisol Screech ({best_calm_act}) at {mins_awake}m awake.",
+                priority="high",
+                tags="sos"
+            )
+            st.rerun()
+
+        if m_row2_r.button("⏸️ Breather (3–5m)", use_container_width=True):
+            db.table("mood_logs").insert({
+                "timestamp": now.isoformat(),
+                "mood_tag": "Fussy / Bored",
+                "mins_awake": mins_awake,
+                "logged_by": parent,
+                "action_taken": "Crib Pause / Parent Breather (3–5m)"
+            }).execute()
+            partner = "Ashley" if parent == "Daniel" else "Daniel"
+            send_ntfy_alert(
+                f"Parent Breather ({parent})",
+                f"{parent} is taking a 3–5m crib pause at {mins_awake}m awake before wind-down.",
+                priority="high",
+                tags="sos"
+            )
+            st.rerun()
+
+        if st.button("🚫 Feed Offered / Refused (Skip 45m)", use_container_width=True):
+            db.table("mood_logs").insert({
+                "timestamp": now.isoformat(),
+                "mood_tag": "Fussy / Bored",
+                "mins_awake": mins_awake,
+                "logged_by": parent,
+                "action_taken": "Feed Offered / Refused"
+            }).execute()
+            st.rerun()
+
+        st.divider()
+        st.caption("**Credit What Worked (Updates Recent Mood or Logs Reset)**")
+        quick_resets = [
+            ("🧸 WFH", "WFH Station Swap (5–10m)"),
+            ("🌿 Out", "Outside / Fresh Air Reset"),
+            ("🤱 Carry", "Carrier / Motion Rocking"),
+            ("🌑 Dark", "Dark Room / Fan Wind-Down"),
+            ("🚗 Car", "Car Ride / Errands")
+        ]
+        q_cols = st.columns(len(quick_resets))
+        for idx, (short_lbl, full_act) in enumerate(quick_resets):
+            if q_cols[idx].button(short_lbl, use_container_width=True, key=f"q_reset_{idx}"):
+                updated_recent = False
+                if not hist_mood_df.empty:
+                    latest_m = hist_mood_df.iloc[0]
+                    if (now - latest_m["ts_dt"]).total_seconds() <= 600 and normalize_action(latest_m.get("action_taken", "")) != "Aborted Crib (5m Reset)":
+                        db.table("mood_logs").update({
+                            "action_taken": full_act
+                        }).eq("id", int(latest_m["id"])).execute()
+                        updated_recent = True
+                if not updated_recent:
+                    db.table("mood_logs").insert({
+                        "timestamp": now.isoformat(),
+                        "mood_tag": "Fussy / Bored",
+                        "mins_awake": mins_awake,
+                        "logged_by": parent,
+                        "action_taken": full_act
+                    }).execute()
+                st.rerun()
 
     # --- HUCKLEBERRY-STYLE 7:00 AM -> 6:59 AM 24-HOUR VISUAL TIMELINE ---
     st.subheader("📊 24-Hour Visual Rhythm (7:00 AM – 6:59 AM)")
