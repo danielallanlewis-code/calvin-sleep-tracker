@@ -2616,7 +2616,7 @@ def render_live_war_room():
         for plan_line in e_debrief["tonight_plan"]:
             st.markdown(f"  - {plan_line}")
 
-    # --- 1-TAP LIVE LOGGING (SLEEP / FEED / DIAPER LEFT • ZERO-DROPDOWN MOOD & RESET RIGHT) ---
+    # --- 1-TAP LIVE LOGGING (SLEEP / FEED / DIAPER LEFT • CALVIN'S MOOD + PARENT ACTIONS/RESETS RIGHT) ---
     col_a, col_b = st.columns(2)
     with col_a:
         if not active_sleep:
@@ -2732,9 +2732,9 @@ def render_live_war_room():
             }).execute()
             st.rerun()
 
-    # --- ZERO-DROPDOWN 1-TAP MOOD & RESET PANEL ---
+    # --- SEPARATED: CALVIN'S MOOD (TOP) & PARENT ACTIONS / RESETS (BOTTOM) ---
     with col_b:
-        st.caption("**1-Tap Mood / Situation**")
+        st.caption("**Calvin's Mood**")
         m_row1_l, m_row1_r = st.columns(2)
         fussy_btn_label = f"😫 Fussy / Bored ({ww_fussy_count})" if ww_fussy_count > 0 else "😫 Fussy / Bored"
         if m_row1_l.button(fussy_btn_label, use_container_width=True):
@@ -2757,8 +2757,7 @@ def render_live_war_room():
             }).execute()
             st.rerun()
 
-        m_row2_l, m_row2_r = st.columns(2)
-        if m_row2_l.button("🚨 Cortisol Screech", use_container_width=True):
+        if st.button("🚨 Cortisol Screech", use_container_width=True):
             db.table("mood_logs").insert({
                 "timestamp": now.isoformat(),
                 "mood_tag": "Cortisol Screech",
@@ -2775,7 +2774,10 @@ def render_live_war_room():
             )
             st.rerun()
 
-        if m_row2_r.button("⏸️ Breather (3–5m)", use_container_width=True):
+        st.divider()
+        st.caption("**Parent Actions & Resets**")
+        a_row1_l, a_row1_r = st.columns(2)
+        if a_row1_l.button("⏸️ Breather (3–5m)", use_container_width=True):
             db.table("mood_logs").insert({
                 "timestamp": now.isoformat(),
                 "mood_tag": "Fussy / Bored",
@@ -2792,7 +2794,7 @@ def render_live_war_room():
             )
             st.rerun()
 
-        if st.button("🚫 Feed Offered / Refused (Skip 45m)", use_container_width=True):
+        if a_row1_r.button("🚫 Feed Refused", use_container_width=True):
             db.table("mood_logs").insert({
                 "timestamp": now.isoformat(),
                 "mood_tag": "Fussy / Bored",
@@ -2802,8 +2804,6 @@ def render_live_war_room():
             }).execute()
             st.rerun()
 
-        st.divider()
-        st.caption("**Credit What Worked (Updates Recent Mood or Logs Reset)**")
         quick_resets = [
             ("🧸 WFH", "WFH Station Swap (5–10m)"),
             ("🌿 Out", "Outside / Fresh Air Reset"),
