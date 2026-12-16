@@ -358,7 +358,7 @@ def classify_feed(start_dt, end_dt, learned_full_mins=4, is_overnight=False):
     return "Top-Off / Snack", dur_mins
 
 # --- HUCKLEBERRY-STYLE 7:00 AM TO 6:59 AM VISUAL TIMELINE BUILDER (5:30 PM NIGHT SPLIT) ---
-def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df, mood_df, active_sleep, active_feed, now):
+def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df, mood_df, active_sleep, now):
     day_end_dt = win_start + timedelta(hours=10, minutes=30)
     bg_df = pd.DataFrame([
         {
@@ -434,22 +434,6 @@ def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df,
                 "Window": f"{r['start_dt'].strftime('%I:%M %p').lstrip('0')} – {r['end_dt'].strftime('%I:%M %p').lstrip('0')}",
                 "Duration": f"{int(round(r['dur']))}m",
                 "By": r.get("logged_by", "")
-            })
-
-    if active_feed and win_start <= now <= win_end:
-        af_dt = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
-        if now > win_start and af_dt < win_end:
-            s_dt = max(win_start, af_dt)
-            vis_end = max(now, min(win_end, s_dt + timedelta(minutes=5)))
-            dur_m = max(1, int(round((now - af_dt).total_seconds() / 60)))
-            bar_rows.append({
-                "Track": "Feeds",
-                "x0": s_dt.isoformat(),
-                "x1": vis_end.isoformat(),
-                "Category": "Full Feed",
-                "Window": f"{af_dt.strftime('%I:%M %p').lstrip('0')} – Now (Active)",
-                "Duration": f"{dur_m}m",
-                "By": active_feed.get("logged_by", "")
             })
 
     if not diaper_df.empty:
@@ -1246,7 +1230,6 @@ def evaluate_day_trajectory(
     earliest_bed_guard = now.replace(hour=18, minute=15 if sleep_debt_trim > 0 else 30, second=0, microsecond=0)
     gap_to_earliest_bed = int((earliest_bed_guard - last_end_dt).total_seconds() / 60)
 
-    # Keep a 15-20m micro-bridge catnap open up to 4:15 PM if skipping N4 would force a >195m wake stretch to 6:15 PM bedtime
     needs_micro_bridge = (
         naps_today_count == 3
         and not aborted_late_nap_today
@@ -1325,7 +1308,7 @@ def evaluate_day_trajectory(
 
 # --- ALL-IN-ONE AUTOPILOT COMMAND ENGINE ---
 def get_recommendation(
-    active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins,
+    active_sleep, last_wake, mins_awake, target_ww, total_day_mins,
     naps_today_count, last_nap_mins, day_awake_mins, now, recent_mood, best_calm,
     best_bored, pace_label, mins_since_feed, last_feed_type, mins_since_diaper,
     last_nap_rescued, hunger_threshold, learned_diaper_gap, next_feed_str,
@@ -1335,33 +1318,12 @@ def get_recommendation(
     feed_recently_refused, breather_active, aborted_late_nap_today, aborted_current_ww=False,
     aborted_time_str=None, live_night_sleep_mins=0, day_cap=195
 ):
-    if active_feed:
-        f_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
-        feeding_mins = max(0, int((now - f_start).total_seconds() / 60))
-        auto_label = (
-            ("Night Comfort / Snack" if feeding_mins <= 3 else "Night Feed")
-            if is_overnight_hours
-            else ("Full Feed" if feeding_mins >= 4 else "Top-Off / Snack")
-        )
-        poop_note = " • 💩 **Check diaper right after feed (change immediately if dirty)**" if (not is_overnight_hours and post_feed_poop_check) else ""
-        if feeding_mins >= 6:
-            return (
-                f"🛑 **UNLATCH CHECK ({feeding_mins}m — {auto_label}):** Calvin pulls 3–4 oz in 4–5m—if active swallowing has slowed, "
-                f"unlatch gently now so he doesn't pacify to sleep on the breast, then tap **Finish Feed**.{poop_note}"
-            )
-        if 4 <= feeding_mins <= 5:
-            return (
-                f"✅ **Full Feed Volume Reached ({feeding_mins}m):** Watch swallowing—unlatch around 5–6m before comfort-suckling starts, "
-                f"then tap **Finish Feed**.{poop_note}"
-            )
-        return f"🍼 **Feeding Active ({feeding_mins}m):** Fast-letdown full feed typically finishes around **4–5m**. Tap **Finish Feed** when done.{poop_note}"
-
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         asleep_mins = max(0, int((now - start_dt).total_seconds() / 60))
         if active_sleep["sleep_type"] == "Nap":
             current_nap_num = naps_today_count + 1
-            feed_after_wake = " • **Offer feed upon waking**" if (mins_until_feed is not None and mins_until_feed <= 45) else (f" • Next feed: **{next_feed_str}**" if next_feed_str not in ("Log feed", "Feeding") else "")
+            feed_after_wake = " • **Offer feed upon waking**" if (mins_until_feed is not None and mins_until_feed <= 45) else (f" • Next feed: **{next_feed_str}**" if next_feed_str != "Log feed" else "")
             if current_nap_num >= 4 and asleep_mins >= 20:
                 return f"⏰ **WAKE HIM NOW (20m Bridge Cap):** End this 4th catnap now so bedtime stays locked around 6:30–7:00 PM.{feed_after_wake}"
             if current_nap_num in (1, 2) and asleep_mins >= 120:
@@ -1395,7 +1357,7 @@ def get_recommendation(
             return f"💤 **Nap #{current_nap_num} Running ({asleep_mins}m):** Leave him undisturbed ({cap_note}).{checkpoint_note}{feed_after_wake}"
         else:
             total_hrs_asleep = round(max(asleep_mins, live_night_sleep_mins) / 60, 1)
-            night_feed_note = f" • 100m soothe-check / {hunger_threshold}m nurse gate (**{next_feed_str}**)" if next_feed_str not in ("Log feed", "Feeding", "Due Now") else ""
+            night_feed_note = f" • 100m soothe-check / {hunger_threshold}m nurse gate (**{next_feed_str}**)" if next_feed_str not in ("Log feed", "Due Now") else ""
             if 4 <= now.hour < 7:
                 return f"🌅 **Morning Snooze Stretch ({total_hrs_asleep}h total night sleep):** Hold in the dark until **6:45–7:00 AM**; log wake-up at or after 6:30 AM to anchor today."
             if asleep_mins <= 45 and (now.hour > 17 or (now.hour == 17 and now.minute >= 30)):
@@ -1449,7 +1411,7 @@ def get_recommendation(
 
     # --- DAYTIME STATUS FOOTER ---
     status_parts = []
-    if next_feed_str not in ("Log feed", "Feeding"):
+    if next_feed_str != "Log feed":
         if fatigue_override or breather_active:
             status_parts.append("🍼 Offer feed upon waking (do not wake from nap)")
         elif feed_recently_refused:
@@ -1599,7 +1561,7 @@ def get_recommendation(
 
 # --- EVALUATE & FIRE PROACTIVE HEADS-UP & CRITICAL PUSH NOTIFICATIONS (NTFY) ---
 def evaluate_and_send_pushes(
-    active_sleep, active_feed, last_end_dt, mins_awake, target_ww, target_label, target_val,
+    active_sleep, last_end_dt, mins_awake, target_ww, target_label, target_val,
     total_day_mins, naps_today_count, pace_label, is_overnight_hours,
     mins_since_feed, hunger_threshold, mins_until_feed, mins_since_diaper,
     learned_diaper_gap, mins_until_diaper, pre_nap_feed_time_str,
@@ -1691,7 +1653,7 @@ def evaluate_and_send_pushes(
                 )
         return
 
-    if active_sleep or active_feed or is_overnight_hours:
+    if active_sleep or is_overnight_hours:
         return
 
     if fatigue_override:
@@ -1813,9 +1775,6 @@ def render_live_war_room():
 
     active_res = db.table("sleep_logs").select("*").is_("end_time", "null").order("id", desc=True).limit(1).execute()
     active_sleep = active_res.data[0] if active_res.data else None
-
-    active_feed_res = db.table("feed_logs").select("*").is_("end_time", "null").order("id", desc=True).limit(1).execute()
-    active_feed = active_feed_res.data[0] if active_feed_res.data else None
 
     last_wake_res = db.table("sleep_logs").select("*").not_.is_("end_time", "null").order("end_time", desc=True).limit(1).execute()
     last_wake = last_wake_res.data[0] if last_wake_res.data else None
@@ -1965,14 +1924,9 @@ def render_live_war_room():
         cycle_dirty_cnt = sum("Dirty" in str(t) for t in cycle_diapers["diaper_type"])
 
     post_feed_poop_check = False
-    if not is_overnight_hours:
-        if active_feed:
-            af_start = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
-            if latest_diaper_dt is None or latest_diaper_dt < af_start:
-                post_feed_poop_check = True
-        elif last_feed_start_dt and mins_since_feed is not None and mins_since_feed <= 20:
-            if latest_diaper_dt is None or latest_diaper_dt < last_feed_start_dt:
-                post_feed_poop_check = True
+    if not is_overnight_hours and last_feed_start_dt and mins_since_feed is not None and mins_since_feed <= 20:
+        if latest_diaper_dt is None or latest_diaper_dt < last_feed_start_dt:
+            post_feed_poop_check = True
 
     effective_wake_dt = first_wake_dt
     if not effective_wake_dt:
@@ -2115,9 +2069,7 @@ def render_live_war_room():
     pre_nap_feed_time_str = None
     next_feed_delta = f"100m check / {hunger_threshold}m feed" if is_overnight_hours else f"~{hunger_threshold}m cycle"
 
-    if active_feed:
-        next_feed_str = "Feeding"
-    elif feed_recently_refused:
+    if feed_recently_refused:
         next_feed_str = "Upon Waking"
         next_feed_delta = "Feed refused recently"
     elif last_feed_end_dt:
@@ -2166,7 +2118,7 @@ def render_live_war_room():
     )
 
     evaluate_and_send_pushes(
-        active_sleep, active_feed, last_end_dt, mins_awake, target_ww, target_label, target_val,
+        active_sleep, last_end_dt, mins_awake, target_ww, target_label, target_val,
         total_day_mins, naps_today_count, pace_label, is_overnight_hours,
         mins_since_feed, hunger_threshold, mins_until_feed, mins_since_diaper,
         learned_diaper_gap, mins_until_diaper, pre_nap_feed_time_str,
@@ -2212,352 +2164,199 @@ def render_live_war_room():
         if st.query_params.get("parent") != parent:
             st.query_params["parent"] = parent
 
-    # --- COMPACT TOP POPOVER FOR PAST EVENTS & EDITS ---
+    # --- CLEAN TOP POPOVER SOLELY FOR EDITING / DELETING ALREADY-SAVED LOGS ---
     with top_r:
-        with st.popover("⏱️ Past Event / Edit", use_container_width=True):
-            mode = st.selectbox(
-                "Action",
-                [
-                    "Woke Up Earlier (Set Wake Time)",
-                    "Fell Asleep Earlier (Start Active Timer)",
-                    "Completed Past Nap / Night",
-                    "Log Past Aborted Nap / Rescue",
-                    "Log Past Feed Window",
-                    "Log Past Diaper Change",
-                    "Log New Past Mood / Event",
-                    "Edit or Delete Existing Entry"
-                ],
+        with st.popover("✏️ Edit / Delete Log", use_container_width=True):
+            edit_target = st.segmented_control(
+                "Log type",
+                ["Sleep", "Feed", "Diaper", "Mood", "Aborted"],
+                default="Sleep",
+                selection_mode="single",
                 label_visibility="collapsed"
-            )
+            ) or "Sleep"
 
-            if mode == "Edit or Delete Existing Entry":
-                edit_target = st.segmented_control(
-                    "Log type",
-                    ["Aborted", "Sleep", "Feed", "Diaper", "Mood"],
-                    default="Aborted",
-                    selection_mode="single",
-                    label_visibility="collapsed"
-                ) or "Aborted"
+            if edit_target == "Aborted":
+                if not hist_mood_df.empty:
+                    recent_ab = hist_mood_df[
+                        (hist_mood_df["ts_dt"] >= cycle_start)
+                        & (hist_mood_df["action_taken"].fillna("").str.strip() == "Aborted Crib (5m Reset)")
+                    ].copy()
+                    if not recent_ab.empty:
+                        ab_options = {
+                            f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — Aborted Nap ({row['logged_by']})": row
+                            for _, row in recent_ab.iterrows()
+                        }
+                        sel_ab_label = st.selectbox("Select aborted nap entry", list(ab_options.keys()))
+                        sel_ab = ab_options[sel_ab_label]
+                        new_ab_time = st.time_input("Official abort time", value=sel_ab["ts_dt"].time(), step=60, key="edit_ab_time")
 
-                if edit_target == "Aborted":
-                    if not hist_mood_df.empty:
-                        recent_ab = hist_mood_df[
-                            (hist_mood_df["ts_dt"] >= cycle_start)
-                            & (hist_mood_df["action_taken"].fillna("").str.strip() == "Aborted Crib (5m Reset)")
-                        ].copy()
-                        if not recent_ab.empty:
-                            ab_options = {
-                                f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — Aborted Nap ({row['logged_by']})": row
-                                for _, row in recent_ab.iterrows()
-                            }
-                            sel_ab_label = st.selectbox("Select aborted nap entry", list(ab_options.keys()))
-                            sel_ab = ab_options[sel_ab_label]
-                            new_ab_time = st.time_input("Official abort time", value=sel_ab["ts_dt"].time(), step=60, key="edit_ab_time")
-
-                            ab1, ab2 = st.columns(2)
-                            if ab1.button("💾 Update", use_container_width=True, type="primary"):
-                                upd_dt = resolve_mobile_time(new_ab_time, now)
-                                upd_awake = get_mins_awake_at(upd_dt, hist_sleep_df)
-                                db.table("mood_logs").update({
-                                    "timestamp": upd_dt.isoformat(),
-                                    "mood_tag": "Fussy / Bored",
-                                    "mins_awake": upd_awake,
-                                    "action_taken": "Aborted Crib (5m Reset)"
-                                }).eq("id", int(sel_ab["id"])).execute()
-                                st.rerun()
-                            if ab2.button("🗑️ Delete", use_container_width=True):
-                                db.table("mood_logs").delete().eq("id", int(sel_ab["id"])).execute()
-                                st.rerun()
-                        else:
-                            st.caption("No aborted naps in the last 24h.")
+                        ab1, ab2 = st.columns(2)
+                        if ab1.button("💾 Update", use_container_width=True, type="primary"):
+                            upd_dt = resolve_mobile_time(new_ab_time, now)
+                            upd_awake = get_mins_awake_at(upd_dt, hist_sleep_df)
+                            db.table("mood_logs").update({
+                                "timestamp": upd_dt.isoformat(),
+                                "mood_tag": "Fussy / Bored",
+                                "mins_awake": upd_awake,
+                                "action_taken": "Aborted Crib (5m Reset)"
+                            }).eq("id", int(sel_ab["id"])).execute()
+                            st.rerun()
+                        if ab2.button("🗑️ Delete", use_container_width=True):
+                            db.table("mood_logs").delete().eq("id", int(sel_ab["id"])).execute()
+                            st.rerun()
                     else:
-                        st.caption("No aborted naps available.")
-
-                elif edit_target == "Mood":
-                    if not hist_mood_df.empty:
-                        recent_m = hist_mood_df[hist_mood_df["ts_dt"] >= cycle_start].copy()
-                        if not recent_m.empty:
-                            m_options = {
-                                f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — {row['mood_tag']} ({row['action_taken']})": row
-                                for _, row in recent_m.iterrows()
-                            }
-                            selected_m_label = st.selectbox("Select mood entry", list(m_options.keys()))
-                            sel_m = m_options[selected_m_label]
-
-                            new_m_time = st.time_input("Time", value=sel_m["ts_dt"].time(), step=60, key="edit_m_time")
-                            edit_mood_list = MOOD_OPTIONS if sel_m["mood_tag"] in MOOD_OPTIONS else [sel_m["mood_tag"]] + MOOD_OPTIONS
-                            m_idx = edit_mood_list.index(sel_m["mood_tag"])
-                            new_m_tag = st.selectbox("Mood / Event", edit_mood_list, index=m_idx, key="edit_m_tag")
-
-                            norm_sel_act = normalize_action(sel_m["action_taken"])
-                            act_list = STANDARD_ACTIONS if norm_sel_act in STANDARD_ACTIONS else [norm_sel_act] + STANDARD_ACTIONS
-                            a_idx = act_list.index(norm_sel_act) if norm_sel_act in act_list else 0
-                            new_m_act = st.selectbox("Action taken", act_list, index=a_idx, accept_new_options=True, key="edit_m_act")
-
-                            eb1, eb2 = st.columns(2)
-                            if eb1.button("💾 Update", use_container_width=True, type="primary"):
-                                upd_dt = resolve_mobile_time(new_m_time, now)
-                                upd_awake = get_mins_awake_at(upd_dt, hist_sleep_df)
-                                db.table("mood_logs").update({
-                                    "timestamp": upd_dt.isoformat(),
-                                    "mood_tag": new_m_tag,
-                                    "mins_awake": upd_awake,
-                                    "action_taken": new_m_act
-                                }).eq("id", int(sel_m["id"])).execute()
-                                st.rerun()
-                            if eb2.button("🗑️ Delete", use_container_width=True):
-                                db.table("mood_logs").delete().eq("id", int(sel_m["id"])).execute()
-                                st.rerun()
-                        else:
-                            st.caption("No mood entries in the last 24h.")
-                    else:
-                        st.caption("No mood entries available.")
-
-                elif edit_target == "Feed":
-                    if not hist_feed_df.empty:
-                        recent_f = hist_feed_df[hist_feed_df["end_dt"] >= cycle_start].copy()
-                        if not recent_f.empty:
-                            f_options = {
-                                f"{row['start_dt'].strftime('%I:%M %p').lstrip('0')} – {row['end_dt'].strftime('%I:%M %p').lstrip('0')} ({row['feed_type']}, {int(round(row['dur']))}m)": row
-                                for _, row in recent_f.iterrows()
-                            }
-                            selected_f_label = st.selectbox("Select feed entry", list(f_options.keys()))
-                            sel_f = f_options[selected_f_label]
-
-                            fc1, fc2 = st.columns(2)
-                            new_f_start = fc1.time_input("Started", value=sel_f["start_dt"].time(), step=60, key="edit_f_start")
-                            new_f_end = fc2.time_input("Ended", value=sel_f["end_dt"].time(), step=60, key="edit_f_end")
-
-                            fb1, fb2 = st.columns(2)
-                            if fb1.button("💾 Update", use_container_width=True, type="primary"):
-                                upd_fs = resolve_mobile_time(new_f_start, now)
-                                upd_fe = resolve_mobile_time(new_f_end, now)
-                                if upd_fs > upd_fe:
-                                    upd_fs -= timedelta(days=1)
-                                upd_ftype, _ = classify_feed(upd_fs, upd_fe, learned_full_mins, is_overnight_hours)
-                                db.table("feed_logs").update({
-                                    "timestamp": upd_fs.isoformat(),
-                                    "end_time": upd_fe.isoformat(),
-                                    "feed_type": upd_ftype
-                                }).eq("id", int(sel_f["id"])).execute()
-                                st.rerun()
-                            if fb2.button("🗑️ Delete", use_container_width=True):
-                                db.table("feed_logs").delete().eq("id", int(sel_f["id"])).execute()
-                                st.rerun()
-                        else:
-                            st.caption("No completed feeds in the last 24h.")
-                    else:
-                        st.caption("No feed entries available.")
-
-                elif edit_target == "Diaper":
-                    if not hist_diaper_df.empty:
-                        recent_d = hist_diaper_df[hist_diaper_df["ts_dt"] >= cycle_start].copy()
-                        if not recent_d.empty:
-                            d_options = {
-                                f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — {row['diaper_type']} ({row['logged_by']})": row
-                                for _, row in recent_d.iterrows()
-                            }
-                            selected_d_label = st.selectbox("Select diaper entry", list(d_options.keys()))
-                            sel_d = d_options[selected_d_label]
-
-                            new_d_time = st.time_input("Time", value=sel_d["ts_dt"].time(), step=60, key="edit_d_time")
-                            d_idx = DIAPER_TYPES.index(sel_d["diaper_type"]) if sel_d["diaper_type"] in DIAPER_TYPES else 0
-                            new_d_type = st.selectbox("Diaper Type", DIAPER_TYPES, index=d_idx, key="edit_d_type")
-
-                            db1, db2 = st.columns(2)
-                            if db1.button("💾 Update", use_container_width=True, type="primary"):
-                                upd_d_dt = resolve_mobile_time(new_d_time, now)
-                                db.table("diaper_logs").update({
-                                    "timestamp": upd_d_dt.isoformat(),
-                                    "diaper_type": new_d_type
-                                }).eq("id", int(sel_d["id"])).execute()
-                                st.rerun()
-                            if db2.button("🗑️ Delete", use_container_width=True):
-                                db.table("diaper_logs").delete().eq("id", int(sel_d["id"])).execute()
-                                st.rerun()
-                        else:
-                            st.caption("No diapers in the last 24h.")
-                    else:
-                        st.caption("No diaper entries available.")
-
+                        st.caption("No aborted naps in the last 24h.")
                 else:
-                    if not hist_sleep_df.empty:
-                        recent_s = hist_sleep_df[hist_sleep_df["end_dt"] >= cycle_start].copy()
-                        if not recent_s.empty:
-                            s_options = {
-                                f"{row['start_dt'].strftime('%I:%M %p').lstrip('0')} – {row['end_dt'].strftime('%I:%M %p').lstrip('0')} ({row['sleep_type']}, {int(row['dur'])}m)": row
-                                for _, row in recent_s.iterrows()
-                            }
-                            selected_s_label = st.selectbox("Select sleep entry", list(s_options.keys()))
-                            sel_s = s_options[selected_s_label]
+                    st.caption("No aborted naps available.")
 
-                            sc1, sc2 = st.columns(2)
-                            new_s_start = sc1.time_input("Fell asleep", value=sel_s["start_dt"].time(), step=60, key="edit_s_start")
-                            new_s_end = sc2.time_input("Woke up", value=sel_s["end_dt"].time(), step=60, key="edit_s_end")
-                            new_s_rescued = st.checkbox("Nap was rescued / extended", value=bool(sel_s["rescued"]), key="edit_s_rescued")
+            elif edit_target == "Mood":
+                if not hist_mood_df.empty:
+                    recent_m = hist_mood_df[hist_mood_df["ts_dt"] >= cycle_start].copy()
+                    if not recent_m.empty:
+                        m_options = {
+                            f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — {row['mood_tag']} ({row['action_taken']})": row
+                            for _, row in recent_m.iterrows()
+                        }
+                        selected_m_label = st.selectbox("Select mood entry", list(m_options.keys()))
+                        sel_m = m_options[selected_m_label]
 
-                            sb1, sb2 = st.columns(2)
-                            if sb1.button("💾 Update", use_container_width=True, type="primary"):
-                                upd_s_dt = resolve_mobile_time(new_s_start, now)
-                                upd_e_dt = resolve_mobile_time(new_s_end, now)
-                                if upd_s_dt > upd_e_dt:
-                                    upd_s_dt -= timedelta(days=1)
-                                db.table("sleep_logs").update({
-                                    "start_time": upd_s_dt.isoformat(),
-                                    "end_time": upd_e_dt.isoformat(),
-                                    "rescued": new_s_rescued
-                                }).eq("id", int(sel_s["id"])).execute()
-                                st.rerun()
-                            if sb2.button("🗑️ Delete", use_container_width=True):
-                                db.table("sleep_logs").delete().eq("id", int(sel_s["id"])).execute()
-                                st.rerun()
-                        else:
-                            st.caption("No completed sleeps in the last 24h.")
+                        new_m_time = st.time_input("Time", value=sel_m["ts_dt"].time(), step=60, key="edit_m_time")
+                        edit_mood_list = MOOD_OPTIONS if sel_m["mood_tag"] in MOOD_OPTIONS else [sel_m["mood_tag"]] + MOOD_OPTIONS
+                        m_idx = edit_mood_list.index(sel_m["mood_tag"])
+                        new_m_tag = st.selectbox("Mood / Event", edit_mood_list, index=m_idx, key="edit_m_tag")
+
+                        norm_sel_act = normalize_action(sel_m["action_taken"])
+                        act_list = STANDARD_ACTIONS if norm_sel_act in STANDARD_ACTIONS else [norm_sel_act] + STANDARD_ACTIONS
+                        a_idx = act_list.index(norm_sel_act) if norm_sel_act in act_list else 0
+                        new_m_act = st.selectbox("Action taken", act_list, index=a_idx, accept_new_options=True, key="edit_m_act")
+
+                        eb1, eb2 = st.columns(2)
+                        if eb1.button("💾 Update", use_container_width=True, type="primary"):
+                            upd_dt = resolve_mobile_time(new_m_time, now)
+                            upd_awake = get_mins_awake_at(upd_dt, hist_sleep_df)
+                            db.table("mood_logs").update({
+                                "timestamp": upd_dt.isoformat(),
+                                "mood_tag": new_m_tag,
+                                "mins_awake": upd_awake,
+                                "action_taken": new_m_act
+                            }).eq("id", int(sel_m["id"])).execute()
+                            st.rerun()
+                        if eb2.button("🗑️ Delete", use_container_width=True):
+                            db.table("mood_logs").delete().eq("id", int(sel_m["id"])).execute()
+                            st.rerun()
                     else:
-                        st.caption("No sleep entries available.")
+                        st.caption("No mood entries in the last 24h.")
+                else:
+                    st.caption("No mood entries available.")
 
-            elif mode == "Log Past Aborted Nap / Rescue":
-                past_ab_t = st.time_input("Time nap/rescue was aborted", value=(now - timedelta(minutes=10)).time(), step=60)
-                if st.button("Save Aborted Nap Time", use_container_width=True, type="primary"):
-                    ab_dt = resolve_mobile_time(past_ab_t, now)
-                    calc_awake = get_mins_awake_at(ab_dt, hist_sleep_df)
-                    db.table("mood_logs").insert({
-                        "timestamp": ab_dt.isoformat(),
-                        "mood_tag": "Fussy / Bored",
-                        "mins_awake": calc_awake,
-                        "logged_by": parent,
-                        "action_taken": "Aborted Crib (5m Reset)"
-                    }).execute()
-                    st.rerun()
+            elif edit_target == "Feed":
+                if not hist_feed_df.empty:
+                    recent_f = hist_feed_df[hist_feed_df["end_dt"] >= cycle_start].copy()
+                    if not recent_f.empty:
+                        f_options = {
+                            f"{row['start_dt'].strftime('%I:%M %p').lstrip('0')} – {row['end_dt'].strftime('%I:%M %p').lstrip('0')} ({row['feed_type']}, {int(round(row['dur']))}m)": row
+                            for _, row in recent_f.iterrows()
+                        }
+                        selected_f_label = st.selectbox("Select feed entry", list(f_options.keys()))
+                        sel_f = f_options[selected_f_label]
 
-            elif mode == "Log Past Diaper Change":
-                past_d_t = st.time_input("Time of diaper change", value=(now - timedelta(minutes=10)).time(), step=60)
-                past_d_kind = st.selectbox("Diaper Type", DIAPER_TYPES, key="past_d_kind")
-                if st.button("Save Past Diaper Change", use_container_width=True, type="primary"):
-                    d_dt = resolve_mobile_time(past_d_t, now)
-                    db.table("diaper_logs").insert({
-                        "timestamp": d_dt.isoformat(),
-                        "diaper_type": past_d_kind,
-                        "logged_by": parent
-                    }).execute()
-                    st.rerun()
+                        fc1, fc2 = st.columns(2)
+                        new_f_start = fc1.time_input("Started", value=sel_f["start_dt"].time(), step=60, key="edit_f_start")
+                        new_f_end = fc2.time_input("Ended", value=sel_f["end_dt"].time(), step=60, key="edit_f_end")
 
-            elif mode == "Log Past Feed Window":
-                fc_start, fc_end = st.columns(2)
-                past_feed_s = fc_start.time_input("Feed started", value=(now - timedelta(minutes=20)).time(), step=60)
-                past_feed_e = fc_end.time_input("Feed ended", value=(now - timedelta(minutes=10)).time(), step=60)
-                if st.button("Save Past Feed Window", use_container_width=True, type="primary"):
-                    fs_dt = resolve_mobile_time(past_feed_s, now)
-                    fe_dt = resolve_mobile_time(past_feed_e, now)
-                    if fs_dt > fe_dt:
-                        fs_dt -= timedelta(days=1)
-                    auto_ftype, _ = classify_feed(fs_dt, fe_dt, learned_full_mins, is_overnight_hours)
-                    db.table("feed_logs").insert({
-                        "timestamp": fs_dt.isoformat(),
-                        "end_time": fe_dt.isoformat(),
-                        "feed_type": auto_ftype,
-                        "logged_by": parent
-                    }).execute()
-                    st.rerun()
+                        fb1, fb2 = st.columns(2)
+                        if fb1.button("💾 Update", use_container_width=True, type="primary"):
+                            upd_fs = resolve_mobile_time(new_f_start, now)
+                            upd_fe = resolve_mobile_time(new_f_end, now)
+                            if upd_fs > upd_fe:
+                                upd_fs -= timedelta(days=1)
+                            upd_ftype, _ = classify_feed(upd_fs, upd_fe, learned_full_mins, is_overnight_hours)
+                            db.table("feed_logs").update({
+                                "timestamp": upd_fs.isoformat(),
+                                "end_time": upd_fe.isoformat(),
+                                "feed_type": upd_ftype
+                            }).eq("id", int(sel_f["id"])).execute()
+                            st.rerun()
+                        if fb2.button("🗑️ Delete", use_container_width=True):
+                            db.table("feed_logs").delete().eq("id", int(sel_f["id"])).execute()
+                            st.rerun()
+                    else:
+                        st.caption("No completed feeds in the last 24h.")
+                else:
+                    st.caption("No feed entries available.")
 
-            elif mode == "Log New Past Mood / Event":
-                past_mood_t = st.time_input("Time mood / event happened", value=(now - timedelta(minutes=10)).time(), step=60)
-                past_mood_tag = st.selectbox("Mood / Event", MOOD_OPTIONS, key="past_mood_tag")
-                past_action = st.selectbox(
-                    "Action taken (select or type custom)",
-                    STANDARD_ACTIONS,
-                    index=0,
-                    accept_new_options=True,
-                    key="past_action"
-                )
-                if st.button("Save Past Mood Event", use_container_width=True, type="primary"):
-                    mood_dt = resolve_mobile_time(past_mood_t, now)
-                    calc_mins_awake = get_mins_awake_at(mood_dt, hist_sleep_df)
-                    db.table("mood_logs").insert({
-                        "timestamp": mood_dt.isoformat(),
-                        "mood_tag": past_mood_tag,
-                        "mins_awake": calc_mins_awake,
-                        "logged_by": parent,
-                        "action_taken": past_action
-                    }).execute()
-                    st.rerun()
+            elif edit_target == "Diaper":
+                if not hist_diaper_df.empty:
+                    recent_d = hist_diaper_df[hist_diaper_df["ts_dt"] >= cycle_start].copy()
+                    if not recent_d.empty:
+                        d_options = {
+                            f"{row['ts_dt'].strftime('%I:%M %p').lstrip('0')} — {row['diaper_type']} ({row['logged_by']})": row
+                            for _, row in recent_d.iterrows()
+                        }
+                        selected_d_label = st.selectbox("Select diaper entry", list(d_options.keys()))
+                        sel_d = d_options[selected_d_label]
+
+                        new_d_time = st.time_input("Time", value=sel_d["ts_dt"].time(), step=60, key="edit_d_time")
+                        d_idx = DIAPER_TYPES.index(sel_d["diaper_type"]) if sel_d["diaper_type"] in DIAPER_TYPES else 0
+                        new_d_type = st.selectbox("Diaper Type", DIAPER_TYPES, index=d_idx, key="edit_d_type")
+
+                        db1, db2 = st.columns(2)
+                        if db1.button("💾 Update", use_container_width=True, type="primary"):
+                            upd_d_dt = resolve_mobile_time(new_d_time, now)
+                            db.table("diaper_logs").update({
+                                "timestamp": upd_d_dt.isoformat(),
+                                "diaper_type": new_d_type
+                            }).eq("id", int(sel_d["id"])).execute()
+                            st.rerun()
+                        if db2.button("🗑️ Delete", use_container_width=True):
+                            db.table("diaper_logs").delete().eq("id", int(sel_d["id"])).execute()
+                            st.rerun()
+                    else:
+                        st.caption("No diapers in the last 24h.")
+                else:
+                    st.caption("No diaper entries available.")
 
             else:
-                custom_type = st.segmented_control(
-                    "Type",
-                    ["Nap", "Night"],
-                    default="Nap",
-                    selection_mode="single",
-                    key="custom_type"
-                ) or "Nap"
+                if not hist_sleep_df.empty:
+                    recent_s = hist_sleep_df[hist_sleep_df["end_dt"] >= cycle_start].copy()
+                    if not recent_s.empty:
+                        s_options = {
+                            f"{row['start_dt'].strftime('%I:%M %p').lstrip('0')} – {row['end_dt'].strftime('%I:%M %p').lstrip('0')} ({row['sleep_type']}, {int(row['dur'])}m)": row
+                            for _, row in recent_s.iterrows()
+                        }
+                        selected_s_label = st.selectbox("Select sleep entry", list(s_options.keys()))
+                        sel_s = s_options[selected_s_label]
 
-                if mode == "Woke Up Earlier (Set Wake Time)":
-                    wake_t = st.time_input("Wake-up time", value=(now - timedelta(minutes=15)).time(), step=60)
-                    rescued_custom = st.checkbox("Nap was rescued / extended", key="rescued_wake")
-                    if st.button("Save Wake-Up Time", use_container_width=True, type="primary"):
-                        wake_dt = resolve_mobile_time(wake_t, now)
-                        if active_sleep:
+                        sc1, sc2 = st.columns(2)
+                        new_s_start = sc1.time_input("Fell asleep", value=sel_s["start_dt"].time(), step=60, key="edit_s_start")
+                        new_s_end = sc2.time_input("Woke up", value=sel_s["end_dt"].time(), step=60, key="edit_s_end")
+                        new_s_rescued = st.checkbox("Nap was rescued / extended", value=bool(sel_s["rescued"]), key="edit_s_rescued")
+
+                        sb1, sb2 = st.columns(2)
+                        if sb1.button("💾 Update", use_container_width=True, type="primary"):
+                            upd_s_dt = resolve_mobile_time(new_s_start, now)
+                            upd_e_dt = resolve_mobile_time(new_s_end, now)
+                            if upd_s_dt > upd_e_dt:
+                                upd_s_dt -= timedelta(days=1)
                             db.table("sleep_logs").update({
-                                "end_time": wake_dt.isoformat(),
-                                "rescued": rescued_custom
-                            }).eq("id", active_sleep["id"]).execute()
-                        else:
-                            db.table("sleep_logs").insert({
-                                "sleep_type": custom_type,
-                                "start_time": (wake_dt - timedelta(minutes=30)).isoformat(),
-                                "end_time": wake_dt.isoformat(),
-                                "rescued": rescued_custom,
-                                "logged_by": parent,
-                                "notes": "Manual wake-up baseline"
-                            }).execute()
-                        st.rerun()
-
-                elif mode == "Fell Asleep Earlier (Start Active Timer)":
-                    start_t = st.time_input("Fell asleep at", value=(now - timedelta(minutes=10)).time(), step=60)
-                    if st.button("Start Active Sleep from Time", use_container_width=True, type="primary"):
-                        start_dt = resolve_mobile_time(start_t, now)
-                        if active_sleep:
-                            db.table("sleep_logs").update({
-                                "start_time": start_dt.isoformat(),
-                                "sleep_type": custom_type
-                            }).eq("id", active_sleep["id"]).execute()
-                        else:
-                            db.table("sleep_logs").insert({
-                                "sleep_type": custom_type,
-                                "start_time": start_dt.isoformat(),
-                                "logged_by": parent
-                            }).execute()
-                        st.rerun()
-
+                                "start_time": upd_s_dt.isoformat(),
+                                "end_time": upd_e_dt.isoformat(),
+                                "rescued": new_s_rescued
+                            }).eq("id", int(sel_s["id"])).execute()
+                            st.rerun()
+                        if sb2.button("🗑️ Delete", use_container_width=True):
+                            db.table("sleep_logs").delete().eq("id", int(sel_s["id"])).execute()
+                            st.rerun()
+                    else:
+                        st.caption("No completed sleeps in the last 24h.")
                 else:
-                    c_start, c_end = st.columns(2)
-                    past_start_t = c_start.time_input("Fell asleep", value=(now - timedelta(minutes=45)).time(), step=60)
-                    past_end_t = c_end.time_input("Woke up", value=(now - timedelta(minutes=10)).time(), step=60)
-                    rescued_past = st.checkbox("Nap was rescued / extended", key="rescued_past")
-                    if st.button("Save Completed Sleep", use_container_width=True, type="primary"):
-                        s_dt = resolve_mobile_time(past_start_t, now)
-                        e_dt = resolve_mobile_time(past_end_t, now)
-                        if s_dt > e_dt:
-                            s_dt -= timedelta(days=1)
-                        db.table("sleep_logs").insert({
-                            "sleep_type": custom_type,
-                            "start_time": s_dt.isoformat(),
-                            "end_time": e_dt.isoformat(),
-                            "rescued": rescued_past,
-                            "logged_by": parent
-                        }).execute()
-                        st.rerun()
+                    st.caption("No sleep entries available.")
 
     # --- 4-CARD METRIC STRIP ---
     if active_sleep:
         act_s_mins = active_nap_mins if active_sleep["sleep_type"] == "Nap" else active_night_mins
         state_val = "Asleep"
         state_delta = f"{act_s_mins}m asleep"
-    elif active_feed:
-        f_s_dt = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
-        f_run_mins = max(0, int((now - f_s_dt).total_seconds() / 60))
-        state_val = "Feeding"
-        state_delta = f"{f_run_mins}m feeding"
     else:
         state_val = "Awake"
         state_delta = f"{mins_awake}m awake"
@@ -2576,7 +2375,7 @@ def render_live_war_room():
 
     # --- AUTOPILOT COMMAND BANNER ---
     st.info(get_recommendation(
-        active_sleep, active_feed, last_wake, mins_awake, target_ww, total_day_mins, naps_today_count, last_nap_mins, day_awake_mins,
+        active_sleep, last_wake, mins_awake, target_ww, total_day_mins, naps_today_count, last_nap_mins, day_awake_mins,
         now, recent_mood_event, best_calm_act, best_bored_act, pace_label,
         mins_since_feed, last_feed_type, mins_since_diaper, last_nap_rescued,
         hunger_threshold, learned_diaper_gap, next_feed_str,
@@ -2643,9 +2442,20 @@ def render_live_war_room():
         for plan_line in e_debrief["tonight_plan"]:
             st.markdown(f"  - {plan_line}")
 
-    # --- 1-TAP LIVE LOGGING (SLEEP / FEED / DIAPER LEFT • CALVIN'S MOOD + PARENT ACTIONS/RESETS RIGHT) ---
+    # --- SESSION STATE FOR INLINE LOGGING DRAWERS ---
+    if "active_drawer" not in st.session_state:
+        st.session_state.active_drawer = None
+    if "drawer_offset" not in st.session_state:
+        st.session_state.drawer_offset = 0
+
+    def open_drawer(drawer_cfg):
+        st.session_state.active_drawer = drawer_cfg
+        st.session_state.drawer_offset = 0
+
+    # --- MAIN 2-COLUMN ACTION PANEL ---
     col_a, col_b = st.columns(2)
     with col_a:
+        st.caption("**Sleep (Live + Rescue / Abort)**")
         if not active_sleep:
             default_sleep_val = "Night" if (now.hour > 17 or (now.hour == 17 and now.minute >= 30) or now.hour < 7 or aborted_late_nap_today) else "Nap"
             sleep_kind = st.segmented_control(
@@ -2661,7 +2471,9 @@ def render_live_war_room():
                     "start_time": now.isoformat(),
                     "logged_by": parent
                 }).execute()
+                st.session_state.active_drawer = None
                 st.rerun()
+
             if can_rescue_last_nap:
                 nap_start_str = datetime.fromisoformat(last_wake["start_time"]).astimezone(TZ).strftime("%I:%M %p").lstrip("0")
                 r_col1, r_col2 = st.columns(2)
@@ -2673,32 +2485,29 @@ def render_live_war_room():
                     st.rerun()
                 ab_label = f"✅ Aborted ({aborted_time_str})" if aborted_current_ww else "❌ Aborted Nap"
                 if r_col2.button(ab_label, use_container_width=True, disabled=aborted_current_ww):
-                    db.table("mood_logs").insert({
-                        "timestamp": now.isoformat(),
+                    open_drawer({
+                        "kind": "mood",
+                        "label": "Aborted Nap",
                         "mood_tag": "Fussy / Bored",
-                        "mins_awake": mins_awake,
-                        "logged_by": parent,
                         "action_taken": "Aborted Crib (5m Reset)"
-                    }).execute()
-                    send_ntfy_alert(
-                        f"Aborted Nap Logged ({now.strftime('%I:%M %p').lstrip('0')})",
-                        f"{parent} aborted nap/rescue at {mins_awake}m awake — next wake window trimmed by 10m.",
-                        priority="default",
-                        tags="x"
-                    )
+                    })
                     st.rerun()
             elif not is_overnight_hours and not aborted_current_ww and mins_awake >= 60:
                 if st.button("❌ Aborted Nap Attempt", use_container_width=True):
-                    db.table("mood_logs").insert({
-                        "timestamp": now.isoformat(),
+                    open_drawer({
+                        "kind": "mood",
+                        "label": "Aborted Nap Attempt",
                         "mood_tag": "Fussy / Bored",
-                        "mins_awake": mins_awake,
-                        "logged_by": parent,
                         "action_taken": "Aborted Crib (5m Reset)"
-                    }).execute()
+                    })
                     st.rerun()
+
+            s_sub1, s_sub2 = st.columns(2)
+            if s_sub1.button("⏱️ Past Sleep", use_container_width=True):
+                open_drawer({"kind": "past_sleep", "sleep_type": sleep_kind})
+                st.rerun()
             if morning_wake_str == "Not logged" and 6 <= now.hour < 12:
-                if st.button("☀️ Morning Wake-Up Now", use_container_width=True):
+                if s_sub2.button("☀️ Wake Anchor", use_container_width=True):
                     db.table("sleep_logs").insert({
                         "sleep_type": "Night",
                         "start_time": (now - timedelta(hours=10)).isoformat(),
@@ -2714,121 +2523,77 @@ def render_live_war_room():
                     "end_time": now.isoformat(),
                     "rescued": rescued
                 }).eq("id", active_sleep["id"]).execute()
+                st.session_state.active_drawer = None
                 st.rerun()
 
         st.divider()
-        if not active_feed:
-            if st.button("🍼 Start Feed Now", use_container_width=True):
-                db.table("feed_logs").insert({
-                    "timestamp": now.isoformat(),
-                    "feed_type": "In Progress",
-                    "logged_by": parent
-                }).execute()
-                st.rerun()
-        else:
-            f_start_dt = datetime.fromisoformat(active_feed["timestamp"]).astimezone(TZ)
-            auto_type, auto_mins = classify_feed(f_start_dt, now, learned_full_mins, is_overnight_hours)
-            if st.button(f"✅ Finish Feed ({auto_mins}m → {auto_type})", use_container_width=True, type="primary"):
-                db.table("feed_logs").update({
-                    "end_time": now.isoformat(),
-                    "feed_type": auto_type
-                }).eq("id", active_feed["id"]).execute()
-                st.rerun()
+        st.caption("**Feed & Diaper (Start/End Time)**")
+        if st.button("🍼 Log Feed (Start → End)", use_container_width=True):
+            open_drawer({"kind": "feed"})
+            st.rerun()
 
-        st.divider()
         d1, d2, d3 = st.columns(3)
         if d1.button("💧 Wet", use_container_width=True):
-            db.table("diaper_logs").insert({
-                "timestamp": now.isoformat(),
-                "diaper_type": "Wet",
-                "logged_by": parent
-            }).execute()
+            open_drawer({"kind": "diaper", "diaper_type": "Wet"})
             st.rerun()
         if d2.button("💩 Dirty", use_container_width=True):
-            db.table("diaper_logs").insert({
-                "timestamp": now.isoformat(),
-                "diaper_type": "Dirty",
-                "logged_by": parent
-            }).execute()
+            open_drawer({"kind": "diaper", "diaper_type": "Dirty"})
             st.rerun()
         if d3.button("💧💩 Both", use_container_width=True):
-            db.table("diaper_logs").insert({
-                "timestamp": now.isoformat(),
-                "diaper_type": "Wet + Dirty",
-                "logged_by": parent
-            }).execute()
+            open_drawer({"kind": "diaper", "diaper_type": "Wet + Dirty"})
             st.rerun()
 
-    # --- SEPARATED: CALVIN'S MOOD (TOP) & PARENT ACTIONS / RESETS (BOTTOM) ---
+    # --- RIGHT COLUMN: CALVIN'S MOOD & PARENT ACTIONS / RESETS (1-TAP OFFSET DRAWER) ---
     with col_b:
         st.caption("**Calvin's Mood**")
         m_row1_l, m_row1_r = st.columns(2)
         fussy_btn_label = f"😫 Fussy / Bored ({ww_fussy_count})" if ww_fussy_count > 0 else "😫 Fussy / Bored"
         if m_row1_l.button(fussy_btn_label, use_container_width=True):
-            db.table("mood_logs").insert({
-                "timestamp": now.isoformat(),
+            open_drawer({
+                "kind": "mood",
+                "label": "Fussy / Bored",
                 "mood_tag": "Fussy / Bored",
-                "mins_awake": mins_awake,
-                "logged_by": parent,
                 "action_taken": best_bored_act
-            }).execute()
+            })
             st.rerun()
 
         if m_row1_r.button("🤸 Wired (+15m WW)", use_container_width=True):
-            db.table("mood_logs").insert({
-                "timestamp": now.isoformat(),
+            open_drawer({
+                "kind": "mood",
+                "label": "Wired (+15m WW)",
                 "mood_tag": "Wired / Fighting Sleep",
-                "mins_awake": mins_awake,
-                "logged_by": parent,
                 "action_taken": "New Room / Toy Switch"
-            }).execute()
+            })
             st.rerun()
 
         if st.button("🚨 Cortisol Screech", use_container_width=True):
-            db.table("mood_logs").insert({
-                "timestamp": now.isoformat(),
+            open_drawer({
+                "kind": "mood",
+                "label": "Cortisol Screech",
                 "mood_tag": "Cortisol Screech",
-                "mins_awake": mins_awake,
-                "logged_by": parent,
                 "action_taken": best_calm_act
-            }).execute()
-            partner = "Ashley" if parent == "Daniel" else "Daniel"
-            send_ntfy_alert(
-                f"Heads-Up for {partner} (Cortisol Screech)",
-                f"{parent} logged Cortisol Screech ({best_calm_act}) at {mins_awake}m awake.",
-                priority="high",
-                tags="sos"
-            )
+            })
             st.rerun()
 
         st.divider()
         st.caption("**Parent Actions & Resets**")
         a_row1_l, a_row1_r = st.columns(2)
         if a_row1_l.button("⏸️ Breather (3–5m)", use_container_width=True):
-            db.table("mood_logs").insert({
-                "timestamp": now.isoformat(),
+            open_drawer({
+                "kind": "mood",
+                "label": "Parent Breather (3–5m)",
                 "mood_tag": "Fussy / Bored",
-                "mins_awake": mins_awake,
-                "logged_by": parent,
                 "action_taken": "Crib Pause / Parent Breather (3–5m)"
-            }).execute()
-            partner = "Ashley" if parent == "Daniel" else "Daniel"
-            send_ntfy_alert(
-                f"Parent Breather ({parent})",
-                f"{parent} is taking a 3–5m crib pause at {mins_awake}m awake before wind-down.",
-                priority="high",
-                tags="sos"
-            )
+            })
             st.rerun()
 
         if a_row1_r.button("🚫 Feed Refused", use_container_width=True):
-            db.table("mood_logs").insert({
-                "timestamp": now.isoformat(),
+            open_drawer({
+                "kind": "mood",
+                "label": "Feed Offered / Refused",
                 "mood_tag": "Fussy / Bored",
-                "mins_awake": mins_awake,
-                "logged_by": parent,
                 "action_taken": "Feed Offered / Refused"
-            }).execute()
+            })
             st.rerun()
 
         quick_resets = [
@@ -2841,23 +2606,177 @@ def render_live_war_room():
         q_cols = st.columns(len(quick_resets))
         for idx, (short_lbl, full_act) in enumerate(quick_resets):
             if q_cols[idx].button(short_lbl, use_container_width=True, key=f"q_reset_{idx}"):
-                updated_recent = False
-                if not hist_mood_df.empty:
-                    latest_m = hist_mood_df.iloc[0]
-                    if (now - latest_m["ts_dt"]).total_seconds() <= 600 and normalize_action(latest_m.get("action_taken", "")) != "Aborted Crib (5m Reset)":
-                        db.table("mood_logs").update({
-                            "action_taken": full_act
-                        }).eq("id", int(latest_m["id"])).execute()
-                        updated_recent = True
-                if not updated_recent:
-                    db.table("mood_logs").insert({
-                        "timestamp": now.isoformat(),
-                        "mood_tag": "Fussy / Bored",
-                        "mins_awake": mins_awake,
-                        "logged_by": parent,
-                        "action_taken": full_act
-                    }).execute()
+                open_drawer({
+                    "kind": "reset",
+                    "label": full_act,
+                    "action_taken": full_act
+                })
                 st.rerun()
+
+    # --- INLINE TIME ENTRY DRAWER (OPENS WHENEVER FEED, DIAPER, MOOD, RESET, OR PAST SLEEP IS TAPPED) ---
+    drawer = st.session_state.active_drawer
+    if drawer:
+        with st.container(border=True):
+            dkind = drawer["kind"]
+            if dkind == "feed":
+                st.markdown("**🍼 Log Feed Window (Start → End)**")
+                fc1, fc2 = st.columns(2)
+                f_start_in = fc1.time_input("Start time", value=(now - timedelta(minutes=5)).time(), step=60, key="dr_feed_s")
+                f_end_in = fc2.time_input("End time", value=now.time(), step=60, key="dr_feed_e")
+                fs_dt = resolve_mobile_time(f_start_in, now)
+                fe_dt = resolve_mobile_time(f_end_in, now)
+                if fs_dt > fe_dt:
+                    fs_dt -= timedelta(days=1)
+                preview_type, preview_mins = classify_feed(fs_dt, fe_dt, learned_full_mins, is_overnight_hours)
+                b_save, b_cancel = st.columns([3, 1])
+                if b_save.button(f"💾 Save Feed ({preview_mins}m → {preview_type})", use_container_width=True, type="primary"):
+                    db.table("feed_logs").insert({
+                        "timestamp": fs_dt.isoformat(),
+                        "end_time": fe_dt.isoformat(),
+                        "feed_type": preview_type,
+                        "logged_by": parent
+                    }).execute()
+                    st.session_state.active_drawer = None
+                    st.rerun()
+                if b_cancel.button("Cancel", use_container_width=True):
+                    st.session_state.active_drawer = None
+                    st.rerun()
+
+            elif dkind == "diaper":
+                d_label = drawer["diaper_type"]
+                st.markdown(f"**🧷 Log Diaper: {d_label}**")
+                oc1, oc2, oc3, oc4 = st.columns(4)
+                if oc1.button("Now", use_container_width=True, key="d_off_0"):
+                    st.session_state.drawer_offset = 0
+                if oc2.button("-5m", use_container_width=True, key="d_off_5"):
+                    st.session_state.drawer_offset = 5
+                if oc3.button("-10m", use_container_width=True, key="d_off_10"):
+                    st.session_state.drawer_offset = 10
+                if oc4.button("-15m", use_container_width=True, key="d_off_15"):
+                    st.session_state.drawer_offset = 15
+
+                default_d_dt = now - timedelta(minutes=st.session_state.drawer_offset)
+                d_time_in = st.time_input("Diaper change time", value=default_d_dt.time(), step=60, key=f"dr_diaper_t_{st.session_state.drawer_offset}")
+                b_save, b_cancel = st.columns([3, 1])
+                if b_save.button(f"💾 Save {d_label} Diaper", use_container_width=True, type="primary"):
+                    d_dt = resolve_mobile_time(d_time_in, now)
+                    db.table("diaper_logs").insert({
+                        "timestamp": d_dt.isoformat(),
+                        "diaper_type": d_label,
+                        "logged_by": parent
+                    }).execute()
+                    st.session_state.active_drawer = None
+                    st.rerun()
+                if b_cancel.button("Cancel", use_container_width=True):
+                    st.session_state.active_drawer = None
+                    st.rerun()
+
+            elif dkind in ("mood", "reset"):
+                m_lbl = drawer["label"]
+                st.markdown(f"**📝 Log {m_lbl}**")
+                oc1, oc2, oc3, oc4 = st.columns(4)
+                if oc1.button("Now", use_container_width=True, key="m_off_0"):
+                    st.session_state.drawer_offset = 0
+                if oc2.button("-5m", use_container_width=True, key="m_off_5"):
+                    st.session_state.drawer_offset = 5
+                if oc3.button("-10m", use_container_width=True, key="m_off_10"):
+                    st.session_state.drawer_offset = 10
+                if oc4.button("-15m", use_container_width=True, key="m_off_15"):
+                    st.session_state.drawer_offset = 15
+
+                default_m_dt = now - timedelta(minutes=st.session_state.drawer_offset)
+                m_time_in = st.time_input("Time it happened", value=default_m_dt.time(), step=60, key=f"dr_mood_t_{st.session_state.drawer_offset}")
+                b_save, b_cancel = st.columns([3, 1])
+                if b_save.button(f"💾 Save {m_lbl}", use_container_width=True, type="primary"):
+                    ev_dt = resolve_mobile_time(m_time_in, now)
+                    ev_awake = get_mins_awake_at(ev_dt, hist_sleep_df) if st.session_state.drawer_offset > 0 else mins_awake
+                    act_val = drawer["action_taken"]
+
+                    if dkind == "reset":
+                        updated_recent = False
+                        if not hist_mood_df.empty:
+                            latest_m = hist_mood_df.iloc[0]
+                            if abs((ev_dt - latest_m["ts_dt"]).total_seconds()) <= 600 and normalize_action(latest_m.get("action_taken", "")) != "Aborted Crib (5m Reset)":
+                                db.table("mood_logs").update({"action_taken": act_val}).eq("id", int(latest_m["id"])).execute()
+                                updated_recent = True
+                        if not updated_recent:
+                            db.table("mood_logs").insert({
+                                "timestamp": ev_dt.isoformat(),
+                                "mood_tag": "Fussy / Bored",
+                                "mins_awake": ev_awake,
+                                "logged_by": parent,
+                                "action_taken": act_val
+                            }).execute()
+                    else:
+                        m_tag = drawer["mood_tag"]
+                        db.table("mood_logs").insert({
+                            "timestamp": ev_dt.isoformat(),
+                            "mood_tag": m_tag,
+                            "mins_awake": ev_awake,
+                            "logged_by": parent,
+                            "action_taken": act_val
+                        }).execute()
+
+                        partner = "Ashley" if parent == "Daniel" else "Daniel"
+                        if m_tag == "Cortisol Screech":
+                            send_ntfy_alert(
+                                f"Heads-Up for {partner} (Cortisol Screech)",
+                                f"{parent} logged Cortisol Screech ({act_val}) at {ev_awake}m awake.",
+                                priority="high",
+                                tags="sos"
+                            )
+                        elif act_val == "Crib Pause / Parent Breather (3–5m)":
+                            send_ntfy_alert(
+                                f"Parent Breather ({parent})",
+                                f"{parent} is taking a 3–5m crib pause at {ev_awake}m awake before wind-down.",
+                                priority="high",
+                                tags="sos"
+                            )
+                        elif act_val == "Aborted Crib (5m Reset)":
+                            send_ntfy_alert(
+                                f"Aborted Nap Logged ({ev_dt.strftime('%I:%M %p').lstrip('0')})",
+                                f"{parent} aborted nap/rescue at {ev_awake}m awake — next wake window trimmed by 10m.",
+                                priority="default",
+                                tags="x"
+                            )
+
+                    st.session_state.active_drawer = None
+                    st.rerun()
+                if b_cancel.button("Cancel", use_container_width=True):
+                    st.session_state.active_drawer = None
+                    st.rerun()
+
+            elif dkind == "past_sleep":
+                st.markdown("**😴 Log Completed Past Sleep (Start → End)**")
+                ps_type = st.segmented_control(
+                    "Type",
+                    ["Nap", "Night"],
+                    default=drawer.get("sleep_type", "Nap"),
+                    selection_mode="single",
+                    key="dr_ps_type"
+                ) or "Nap"
+                sc1, sc2 = st.columns(2)
+                ps_start = sc1.time_input("Fell asleep", value=(now - timedelta(minutes=40)).time(), step=60, key="dr_ps_s")
+                ps_end = sc2.time_input("Woke up", value=now.time(), step=60, key="dr_ps_e")
+                ps_rescued = st.checkbox("Nap was rescued / extended", key="dr_ps_rescued")
+                b_save, b_cancel = st.columns([3, 1])
+                if b_save.button("💾 Save Completed Sleep", use_container_width=True, type="primary"):
+                    s_dt = resolve_mobile_time(ps_start, now)
+                    e_dt = resolve_mobile_time(ps_end, now)
+                    if s_dt > e_dt:
+                        s_dt -= timedelta(days=1)
+                    db.table("sleep_logs").insert({
+                        "sleep_type": ps_type,
+                        "start_time": s_dt.isoformat(),
+                        "end_time": e_dt.isoformat(),
+                        "rescued": ps_rescued,
+                        "logged_by": parent
+                    }).execute()
+                    st.session_state.active_drawer = None
+                    st.rerun()
+                if b_cancel.button("Cancel", use_container_width=True):
+                    st.session_state.active_drawer = None
+                    st.rerun()
 
     # --- HUCKLEBERRY-STYLE 7:00 AM -> 6:59 AM 24-HOUR VISUAL TIMELINE ---
     st.subheader("📊 24-Hour Visual Rhythm (7:00 AM – 6:59 AM)")
@@ -2877,7 +2796,7 @@ def render_live_war_room():
 
     timeline_chart = build_huckleberry_timeline(
         win_start, win_end, hist_sleep_df, hist_feed_df, hist_diaper_df, hist_mood_df,
-        active_sleep, active_feed, now
+        active_sleep, now
     )
     st.altair_chart(timeline_chart, use_container_width=True)
 
