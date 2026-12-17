@@ -1168,7 +1168,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
         transition_metrics, feed_nap_scatter, personal_awake_goal
     )
 
-# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (MICRO-BRIDGE PROTECTION + SCALED TRIMS) ---
+# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (NO 2-NAP JUMPS + BRIDGE PROTECTION) ---
 def evaluate_day_trajectory(
     active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins,
     last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now,
@@ -1230,17 +1230,18 @@ def evaluate_day_trajectory(
     earliest_bed_guard = now.replace(hour=18, minute=15 if sleep_debt_trim > 0 else 30, second=0, microsecond=0)
     gap_to_earliest_bed = int((earliest_bed_guard - last_end_dt).total_seconds() / 60)
 
-    needs_micro_bridge = (
-        naps_today_count == 3
+    # Always keep a 20–25m bridge catnap open for N3 (even if N1+N2 hit day_cap) or N4
+    # whenever skipping it would force a >195m wake stretch to bedtime.
+    needs_bridge_nap = (
+        naps_today_count in (2, 3)
         and not aborted_late_nap_today
         and gap_to_earliest_bed > 195
-        and rem_budget >= 15
         and (now.hour < 16 or (now.hour == 16 and now.minute <= 15))
     )
 
     natural_3nap_complete = (
         naps_today_count == 3
-        and not needs_micro_bridge
+        and not needs_bridge_nap
         and (
             total_day_mins >= 120
             or (last_end_dt.hour > 15 or (last_end_dt.hour == 15 and last_end_dt.minute >= 15))
@@ -1249,11 +1250,10 @@ def evaluate_day_trajectory(
     )
 
     allow_late_bridge = (
-        naps_today_count == 3
+        naps_today_count in (2, 3)
         and not aborted_late_nap_today
         and not natural_3nap_complete
-        and (day_awake_mins < 420 or needs_micro_bridge)
-        and rem_budget >= 15
+        and (day_awake_mins < 420 or needs_bridge_nap)
     )
     cutoff_dt = now.replace(hour=16, minute=35, second=0, microsecond=0) if allow_late_bridge else now.replace(hour=15, minute=45, second=0, microsecond=0)
 
@@ -1262,7 +1262,7 @@ def evaluate_day_trajectory(
         or natural_3nap_complete
         or ideal_nap_dt >= cutoff_dt
         or now >= cutoff_dt
-        or rem_budget < 15
+        or (rem_budget < 15 and not needs_bridge_nap)
         or naps_today_count >= 4
     ):
         bed_ww = slot_targets["bed"]
@@ -1287,7 +1287,7 @@ def evaluate_day_trajectory(
         pace_label = f"{naps_today_count}-Nap Day (Final Stretch{trim_label})"
         return effective_bed_ww, "Target Bedtime", proj_bed.strftime("%I:%M %p").lstrip("0"), pace_label, proj_bed
 
-    if needs_micro_bridge:
+    if needs_bridge_nap:
         latest_bridge_dt = now.replace(hour=16, minute=15, second=0, microsecond=0)
         if ideal_nap_dt > latest_bridge_dt:
             ideal_nap_dt = latest_bridge_dt
@@ -1299,9 +1299,9 @@ def evaluate_day_trajectory(
     if naps_today_count < 2:
         base_pace = "3-Nap Pace" if (last_nap_mins >= 45 or naps_today_count == 0) else "4-Nap Watch (Short N1)"
     elif naps_today_count == 2:
-        base_pace = "3-Nap Day" if total_day_mins >= 95 else "4-Nap Bridge Day"
+        base_pace = "3-Nap Micro-Bridge (20–25m Cap)" if needs_bridge_nap else ("3-Nap Day" if total_day_mins >= 95 else "4-Nap Bridge Day")
     else:
-        base_pace = "4-Nap Micro-Bridge (15–20m Cap)" if needs_micro_bridge else "4-Nap Catnap Bridge"
+        base_pace = "4-Nap Micro-Bridge (15–20m Cap)" if needs_bridge_nap else "4-Nap Catnap Bridge"
     pace_label = f"{base_pace}{adj_tag}"
 
     return base_ww, f"Sweet Spot N{next_nap_num}", ideal_nap_dt.strftime("%I:%M %p").lstrip("0"), pace_label, ideal_nap_dt
@@ -1526,13 +1526,13 @@ def get_recommendation(
         return f"🛏️ **START BEDTIME ROUTINE NOW ({mins_awake}m awake):** Finish bath,{diaper_cmd}{feed_routine_cmd} and put down calm/drowsy in dark wind-down now.{status_tail}"
 
     if "Micro-Bridge" in pace_label or "Catnap Bridge" in pace_label:
-        cap_txt = "15–20m" if "Micro-Bridge" in pace_label else "20–25m"
+        cap_txt = "20–25m" if "3-Nap" in pace_label else ("15–20m" if "Micro-Bridge" in pace_label else "20–25m")
         if is_hungry_due:
             return f"🍼 **OFFER FEED NOW ({mins_since_feed}m / {hunger_threshold}m cycle):** Offer a feed now before starting his {cap_txt} bridge catnap wind-down in **{max(0, target_ww - 10 - mins_awake)}m**.{status_tail}"
         if mins_awake < target_ww - 10:
-            return f"🌉 **4-NAP MICRO-BRIDGE ({mins_awake}m / {target_ww}m WW):** Start a quick {cap_txt} bridge catnap wind-down in **{target_ww - 10 - mins_awake}m** to prevent an overtired spiral and protect a 6:30–7:00 PM bedtime.{status_tail}"
+            return f"🌉 **BRIDGE CATNAP ({mins_awake}m / {target_ww}m WW • {pace_label}):** Start a quick {cap_txt} bridge catnap wind-down in **{target_ww - 10 - mins_awake}m** to prevent an overtired spiral and protect a 6:30–7:00 PM bedtime.{status_tail}"
         diaper_cmd = " Change diaper first, then put" if diaper_due else " Put"
-        return f"🎯 **START MICRO-BRIDGE CATNAP NOW ({mins_awake}m awake):**{diaper_cmd} him down now (carrier/stroller/crib) and wake gently at **{cap_txt}** so bedtime stays anchored.{status_tail}"
+        return f"🎯 **START BRIDGE CATNAP NOW ({mins_awake}m awake):**{diaper_cmd} him down now (carrier/stroller/crib) and wake gently at **{cap_txt}** so bedtime stays anchored.{status_tail}"
 
     if is_hungry_due and mins_awake >= target_ww - 30:
         return (
@@ -2613,7 +2613,7 @@ def render_live_war_room():
                 })
                 st.rerun()
 
-    # --- INLINE TIME ENTRY DRAWER (OPENS WHENEVER FEED, DIAPER, MOOD, RESET, OR PAST SLEEP IS TAPPED) ---
+    # --- INLINE TIME ENTRY DRAWER ---
     drawer = st.session_state.active_drawer
     if drawer:
         with st.container(border=True):
