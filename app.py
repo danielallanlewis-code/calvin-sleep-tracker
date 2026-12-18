@@ -10,6 +10,30 @@ st.set_page_config(page_title="Calvin Sleep War Room", page_icon="🍼", layout=
 TZ = pytz.timezone("America/New_York")
 CALVIN_DOB = date(2026, 7, 12)
 
+# --- FERBER PROGRESSIVE CHECK-IN SCHEDULE (MINUTES) ---
+FERBER_SCHEDULES = {
+    1: [3, 5, 10],
+    2: [5, 10, 12],
+    3: [10, 12, 15],
+    4: [12, 15, 17],
+    5: [15, 17, 20],
+    6: [15, 20, 20],
+    7: [20, 20, 20],
+}
+
+def get_ferber_checkins(elapsed_mins, day_num):
+    schedule = FERBER_SCHEDULES.get(day_num, [20, 20, 20])
+    cum = 0
+    for idx, gap in enumerate(schedule):
+        cum += gap
+        if elapsed_mins < cum:
+            return idx + 1, gap, cum, cum - elapsed_mins
+    last_gap = schedule[-1]
+    extra = elapsed_mins - cum
+    repeats = (extra // last_gap) + 1
+    next_due = cum + (repeats * last_gap)
+    return len(schedule) + repeats, last_gap, next_due, next_due - elapsed_mins
+
 # --- CUSTOM CSS TO PREVENT METRIC ELLIPSIS TRUNCATION ---
 st.markdown(
     """
@@ -51,6 +75,7 @@ STANDARD_ACTIONS = [
     "Diaper Change",
     "Teether / Pain Relief",
     "Aborted Crib (5m Reset)",
+    "Ferber Check-In",
     "No Action Needed"
 ]
 
@@ -335,7 +360,7 @@ def send_ntfy_alert(title, message, priority="default", tags="baby_bottle", dedu
     except Exception:
         return False
 
-# --- SMART MOBILE TIME PARSER (HANDLES 24-HR VS 12-HR PM CONFUSION) ---
+# --- SMART MOBILE TIME PARSER ---
 def resolve_mobile_time(t_val, now_dt):
     dt = TZ.localize(datetime.combine(now_dt.date(), t_val))
     if 1 <= t_val.hour <= 5 and now_dt.hour >= 12:
@@ -346,7 +371,6 @@ def resolve_mobile_time(t_val, now_dt):
         dt -= timedelta(days=1)
     return dt
 
-# --- AUTO-CLASSIFY FEED CALIBRATED FOR FAST LETDOWN (≥4m = FULL FEED) ---
 def classify_feed(start_dt, end_dt, learned_full_mins=4, is_overnight=False):
     dur_mins = max(1, int(round((end_dt - start_dt).total_seconds() / 60)))
     if is_overnight or start_dt.hour < 7:
@@ -357,7 +381,7 @@ def classify_feed(start_dt, end_dt, learned_full_mins=4, is_overnight=False):
         return "Full Feed", dur_mins
     return "Top-Off / Snack", dur_mins
 
-# --- HUCKLEBERRY-STYLE 7:00 AM TO 6:59 AM VISUAL TIMELINE BUILDER (5:30 PM NIGHT SPLIT) ---
+# --- HUCKLEBERRY-STYLE 7:00 AM TO 6:59 AM VISUAL TIMELINE BUILDER ---
 def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df, mood_df, active_sleep, now):
     day_end_dt = win_start + timedelta(hours=10, minutes=30)
     bg_df = pd.DataFrame([
@@ -813,7 +837,6 @@ def build_evening_daytime_debrief(
         "tonight_plan": tonight_plan
     }
 
-# --- HELPER: CALCULATE MINS AWAKE AT ANY HISTORICAL TIMESTAMP ---
 def get_mins_awake_at(target_dt, sleep_df):
     if sleep_df.empty:
         return 0
@@ -1168,7 +1191,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
         transition_metrics, feed_nap_scatter, personal_awake_goal
     )
 
-# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (NO 2-NAP JUMPS + BRIDGE + DAY-SLEEP PRESSURE BOOST) ---
+# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (DAY-SLEEP PRESSURE BOOST) ---
 def evaluate_day_trajectory(
     active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins,
     last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now,
@@ -1230,8 +1253,6 @@ def evaluate_day_trajectory(
     earliest_bed_guard = now.replace(hour=18, minute=15 if sleep_debt_trim > 0 else 30, second=0, microsecond=0)
     gap_to_earliest_bed = int((earliest_bed_guard - last_end_dt).total_seconds() / 60)
 
-    # Always keep a 20–25m bridge catnap open for N3 (even if N1+N2 hit day_cap) or N4
-    # whenever skipping it would force a >195m wake stretch to bedtime.
     needs_bridge_nap = (
         naps_today_count in (2, 3)
         and not aborted_late_nap_today
@@ -1268,7 +1289,6 @@ def evaluate_day_trajectory(
         bed_ww = slot_targets["bed"]
         short_nap_trim = get_short_nap_ww_trim(last_nap_mins, is_bedtime=True) if naps_today_count >= 1 else 0
 
-        # Boost final WW when uncapped N1/N2 fill up the day sleep tank
         day_pressure_boost = 0
         if total_day_mins >= 180:
             day_pressure_boost = 20
@@ -1319,7 +1339,7 @@ def evaluate_day_trajectory(
 
     return base_ww, f"Sweet Spot N{next_nap_num}", ideal_nap_dt.strftime("%I:%M %p").lstrip("0"), pace_label, ideal_nap_dt
 
-# --- ALL-IN-ONE AUTOPILOT COMMAND ENGINE ---
+# --- ALL-IN-ONE AUTOPILOT COMMAND ENGINE (FERBER + 5/3/3 OVERNIGHT SUPPORT) ---
 def get_recommendation(
     active_sleep, last_wake, mins_awake, target_ww, total_day_mins,
     naps_today_count, last_nap_mins, day_awake_mins, now, recent_mood, best_calm,
@@ -1329,7 +1349,8 @@ def get_recommendation(
     bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
     ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check,
     feed_recently_refused, breather_active, aborted_late_nap_today, aborted_current_ww=False,
-    aborted_time_str=None, live_night_sleep_mins=0, day_cap=195
+    aborted_time_str=None, live_night_sleep_mins=0, day_cap=195,
+    ferber_enabled=False, ferber_day=1, ferber_start_dt=None, tonight_first_start_dt=None
 ):
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
@@ -1345,6 +1366,10 @@ def get_recommendation(
                 return f"⏰ **WAKE HIM NOW (N3 Cutoff):** End Nap #3 now (90m / 3:45 PM cap) so bedtime stays locked in.{feed_after_wake}"
             if total_day_mins + asleep_mins >= (day_cap - 5):
                 return f"🛑 **WAKE HIM NOW:** Total day sleep hit ~{fmt_hm(day_cap)}. Wake him gently now to prevent a split night.{feed_after_wake}"
+
+            if ferber_enabled:
+                cap_note = "uncapped up to 120m" if current_nap_num in (1, 2) else ("capped at 20m" if current_nap_num >= 4 else "capped at 3:45 PM / 90m")
+                return f"💤 **Nap #{current_nap_num} Running ({asleep_mins}m • Ferber Mode):** Leave him undisturbed ({cap_note}). If he wakes under 45m, use the post-nap 15–20m wait timer.{feed_after_wake}"
 
             should_rescue = (
                 ((current_nap_num <= 2) or (current_nap_num == 3 and total_day_mins < 95))
@@ -1370,12 +1395,20 @@ def get_recommendation(
             return f"💤 **Nap #{current_nap_num} Running ({asleep_mins}m):** Leave him undisturbed ({cap_note}).{checkpoint_note}{feed_after_wake}"
         else:
             total_hrs_asleep = round(max(asleep_mins, live_night_sleep_mins) / 60, 1)
-            night_feed_note = f" • 100m soothe-check / {hunger_threshold}m nurse gate (**{next_feed_str}**)" if next_feed_str not in ("Log feed", "Due Now") else ""
+            night_feed_note = f" • 5/3/3 feed rule active" if ferber_enabled else (f" • 100m soothe-check / {hunger_threshold}m nurse gate (**{next_feed_str}**)" if next_feed_str not in ("Log feed", "Due Now") else "")
             if 4 <= now.hour < 7:
                 return f"🌅 **Morning Snooze Stretch ({total_hrs_asleep}h total night sleep):** Hold in the dark until **6:45–7:00 AM**; log wake-up at or after 6:30 AM to anchor today."
             if asleep_mins <= 45 and (now.hour > 17 or (now.hour == 17 and now.minute >= 30)):
-                return f"🌙 **Night Sleep Started ({asleep_mins}m):** Watch the 35–45m mark. If he wakes, soothe in pitch darkness—do not start a feed."
+                return f"🌙 **Night Sleep Started ({asleep_mins}m):** Watch the 35–45m mark. If he wakes, use Ferber check-ins (no feeding)."
             return f"💤 **Night Sleep Active ({total_hrs_asleep}h / {asleep_mins}m current stretch):** Hold steady—do not wake to feed.{night_feed_note}"
+
+    # --- LIVE FERBER PUT-DOWN CHECK-IN PROMPT ---
+    if ferber_enabled and ferber_start_dt:
+        elapsed_f = max(0, int((now - ferber_start_dt).total_seconds() / 60))
+        ci_num, ci_gap, _, mins_left = get_ferber_checkins(elapsed_f, ferber_day)
+        if mins_left == 0:
+            return f"🔔 **FERBER CHECK-IN #{ci_num} DUE NOW (Day {ferber_day} • {elapsed_f}m in crib):** Go in for 1–2m max, calm voice + gentle pat, **no pick-up / no feed**, then leave and reset."
+        return f"⏳ **FERBER DAY {ferber_day} ACTIVE ({elapsed_f}m in crib):** Next check-in **#{ci_num}** ({ci_gap}m interval) in **{mins_left}m**. Tap **▶️ Fell Asleep Now** once he's out."
 
     is_hungry_due = (mins_since_feed is not None) and (mins_since_feed >= hunger_threshold) and (not feed_recently_refused)
     diaper_due_threshold = int(learned_diaper_gap * 0.85)
@@ -1383,8 +1416,26 @@ def get_recommendation(
     diaper_due = (mins_since_diaper is not None) and (mins_since_diaper >= diaper_due_threshold)
     is_final_stretch = ("Final Stretch" in pace_label)
 
-    # --- OVERNIGHT AWAKE COMMANDS (THREE-TIER SOOTHE-VS-NURSE DECISION TREE) ---
+    # --- OVERNIGHT AWAKE COMMANDS (FERBER 5/3/3 OR CLASSIC THREE-TIER) ---
     if is_overnight_hours:
+        if ferber_enabled:
+            mins_since_bed = int((now - tonight_first_start_dt).total_seconds() / 60) if tonight_first_start_dt else 0
+            # First feed after ≥5h (300m) from bedtime; subsequent feeds ≥3h (180m) since last feed
+            feed_eligible = (
+                (mins_since_feed is not None and mins_since_bed >= 300 and mins_since_feed >= 180)
+                or (mins_since_bed >= 300 and mins_since_feed is None)
+            )
+            if 4 <= now.hour < 7:
+                return f"🌄 **Early Rising Lockout ({now.strftime('%I:%M %p').lstrip('0')}):** Use Ferber check-ins in pitch darkness—do not start the day until **6:45 AM**."
+            if feed_eligible:
+                return f"🍼 **5/3/3 FEED WINDOW OPEN ({fmt_hm(mins_since_bed)} past bedtime / {mins_since_feed}m since last feed):** Nurse in the dark, then place back down **awake** and use Ferber check-ins if needed."
+            sched = FERBER_SCHEDULES.get(ferber_day, [20, 20, 20])
+            return (
+                f"🌙 **Ferber Night Mode — No Feed Yet ({fmt_hm(mins_since_bed)} past bedtime):** "
+                f"Tap **🛌 Placed in Crib (Ferber)** to run Day {ferber_day} check-ins ({'/'.join(map(str, sched))}m). "
+                f"First night feed unlocks at **5h** post-bedtime (then every **3h**)."
+            )
+
         last_sleep_dur = 0
         if last_wake:
             ls_s = datetime.fromisoformat(last_wake["start_time"]).astimezone(TZ)
@@ -1432,7 +1483,7 @@ def get_recommendation(
         elif bedtime_feed_done:
             status_parts.append(f"🍼 Bedtime feed logged ({mins_since_feed}m ago — do not wake once asleep)")
         elif feed_after_bedtime and bedtime_feed_time_str:
-            status_parts.append(f"🍼 Offer bedtime feed at **{bedtime_feed_time_str}** (do not wake once asleep)")
+            status_parts.append(f"🍼 Offer bedtime feed at **{bedtime_feed_time_str}** (finish 20–30m before crib)")
         elif pre_nap_feed_time_str:
             status_parts.append(f"🍼 Offer pre-nap feed at **{pre_nap_feed_time_str}** (before wind-down)")
         elif mins_until_feed is not None and mins_until_feed > 0:
@@ -1484,10 +1535,10 @@ def get_recommendation(
             )
         needs_bed_diaper = (mins_since_diaper is not None) and (mins_since_diaper >= 45)
         diaper_cmd = " put on an overnight diaper," if needs_bed_diaper else ""
-        feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " offer his bedtime feed (unlatch around 5–6m),"
+        feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " finish his bedtime feed 20m before crib,"
         return (
             f"🛏️ **START EARLY 3-NAP BEDTIME NOW ({mins_awake}m awake):** "
-            f"Nap #4 was skipped—finish bath,{diaper_cmd}{feed_routine_cmd} and put him down for night sleep now.{status_tail}"
+            f"Nap #4 was skipped—finish bath,{diaper_cmd}{feed_routine_cmd} and put him down wide awake for night sleep now.{status_tail}"
         )
 
     if recent_mood is not None:
@@ -1535,8 +1586,8 @@ def get_recommendation(
             return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW • {pace_label}):** Start bath/wind-down in **{target_ww - 15 - mins_awake}m** (anchored for ~7:00 AM wake-up).{feed_cmd}{status_tail}"
         needs_bed_diaper = (mins_since_diaper is not None) and (mins_since_diaper >= 45)
         diaper_cmd = " put on a fresh overnight diaper," if needs_bed_diaper else ""
-        feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " offer his bedtime feed (unlatch around 5–6m once swallowing slows),"
-        return f"🛏️ **START BEDTIME ROUTINE NOW ({mins_awake}m awake):** Finish bath,{diaper_cmd}{feed_routine_cmd} and put down calm/drowsy in dark wind-down now.{status_tail}"
+        feed_routine_cmd = "" if (bedtime_feed_done or feed_recently_refused) else " finish bedtime feed 20–30m before crib,"
+        return f"🛏️ **START BEDTIME ROUTINE NOW ({mins_awake}m awake):** Finish bath,{diaper_cmd}{feed_routine_cmd} and put down wide awake in dark wind-down now.{status_tail}"
 
     if "Micro-Bridge" in pace_label or "Catnap Bridge" in pace_label:
         cap_txt = "20–25m" if "3-Nap" in pace_label else ("15–20m" if "Micro-Bridge" in pace_label else "20–25m")
@@ -1580,12 +1631,40 @@ def evaluate_and_send_pushes(
     learned_diaper_gap, mins_until_diaper, pre_nap_feed_time_str,
     bedtime_feed_time_str, bedtime_feed_done, post_feed_poop_check,
     fatigue_override, ww_screech_count, feed_recently_refused, breather_active,
-    m_debrief, e_debrief, now, day_cap=195
+    m_debrief, e_debrief, now, day_cap=195,
+    ferber_enabled=False, ferber_day=1, ferber_start_dt=None,
+    post_nap_wait_mins=15, post_nap_wait_active=False
 ):
     if not st.secrets.get("NTFY_TOPIC", "").strip():
         return
 
     day_key = now.strftime("%Y%m%d")
+
+    # Live Ferber Check-In Alert
+    if ferber_enabled and ferber_start_dt and not active_sleep:
+        elapsed_f = max(0, int((now - ferber_start_dt).total_seconds() / 60))
+        ci_num, ci_gap, _, mins_left = get_ferber_checkins(elapsed_f, ferber_day)
+        if mins_left == 0:
+            send_ntfy_alert(
+                f"Ferber Check-In #{ci_num} Due (Day {ferber_day})",
+                f"{elapsed_f}m in crib. Go in for 1–2m max (calm voice/pat, no pick-up, no feed).",
+                priority="high",
+                tags="bell",
+                dedup_key=f"ferber_ci_{ferber_start_dt.strftime('%Y%m%d_%H%M')}_{ci_num}"
+            )
+        return
+
+    # Post-Nap Short-Nap Wait Complete Alert
+    if ferber_enabled and post_nap_wait_active and last_end_dt and not active_sleep:
+        wait_elapsed = max(0, int((now - last_end_dt).total_seconds() / 60))
+        if wait_elapsed == post_nap_wait_mins:
+            send_ntfy_alert(
+                f"Post-Nap {post_nap_wait_mins}m Wait Done",
+                f"Calvin has been awake {post_nap_wait_mins}m after his short nap. Go in and end the nap now.",
+                priority="high",
+                tags="alarm_clock",
+                dedup_key=f"ferber_postnap_{last_end_dt.strftime('%Y%m%d_%H%M')}_{post_nap_wait_mins}"
+            )
 
     if now.hour == 7 and 0 <= now.minute <= 15 and m_debrief["n_total_mins"] > 0:
         q = m_debrief["quality"]
@@ -1650,20 +1729,6 @@ def evaluate_and_send_pushes(
                 tags="alarm_clock",
                 dedup_key=f"cap_day_{anchor_key}"
             )
-        elif 19 <= asleep_mins <= 24:
-            should_rescue = (
-                ((current_nap_num <= 2) or (current_nap_num == 3 and total_day_mins < 95))
-                and (total_day_mins < 135)
-                and (now.hour < 15 or (now.hour == 15 and now.minute < 30))
-            )
-            if should_rescue:
-                send_ntfy_alert(
-                    f"Nap #{current_nap_num} Cycle Transition (~{asleep_mins}m)",
-                    "Watch the monitor: if Calvin stirs, pause 5m then rescue/rock up to 15m (tap Aborted Nap if still awake past 15m).",
-                    priority="high",
-                    tags="eyes",
-                    dedup_key=f"rescue_watch_{anchor_key}"
-                )
         return
 
     if active_sleep or is_overnight_hours:
@@ -1738,7 +1803,7 @@ def evaluate_and_send_pushes(
         elif bedtime_feed_time_str and is_final_stretch and (target_ww - 20 <= mins_awake <= target_ww - 12):
             send_ntfy_alert(
                 "Bedtime Feed Window Now",
-                f"Offer bedtime feed now (~{bedtime_feed_time_str}) as part of wind-down (unlatch around 5–6m).",
+                f"Offer bedtime feed now (~{bedtime_feed_time_str}) as part of wind-down (finish 20–30m before crib).",
                 priority="default",
                 tags="baby_bottle",
                 dedup_key=f"bed_feed_{anchor_key}"
@@ -1785,6 +1850,21 @@ def render_live_war_room():
     now = datetime.now(TZ)
     dev_profile = get_age_developmental_profile(now)
     day_cap = dev_profile["day_cap"]
+
+    # --- FERBER SESSION STATE DEFAULTS ---
+    if "ferber_enabled" not in st.session_state:
+        st.session_state.ferber_enabled = True
+    if "ferber_day" not in st.session_state:
+        st.session_state.ferber_day = 1
+    if "ferber_start_iso" not in st.session_state:
+        st.session_state.ferber_start_iso = None
+    if "ferber_post_nap_wait_mins" not in st.session_state:
+        st.session_state.ferber_post_nap_wait_mins = 15
+
+    ferber_start_dt = (
+        datetime.fromisoformat(st.session_state.ferber_start_iso).astimezone(TZ)
+        if st.session_state.ferber_start_iso else None
+    )
 
     active_res = db.table("sleep_logs").select("*").is_("end_time", "null").order("id", desc=True).limit(1).execute()
     active_sleep = active_res.data[0] if active_res.data else None
@@ -1881,11 +1961,14 @@ def render_live_war_room():
     mins_awake = 0
     last_end_dt = None
     can_rescue_last_nap = False
+    post_nap_wait_active = False
     if not active_sleep and last_wake:
         last_end_dt = datetime.fromisoformat(last_wake["end_time"]).astimezone(TZ)
         mins_awake = max(0, int((now - last_end_dt).total_seconds() / 60))
         if last_wake["sleep_type"] == "Nap" and mins_awake <= 35:
             can_rescue_last_nap = True
+        if last_wake["sleep_type"] == "Nap" and 0 < last_nap_mins < 45 and mins_awake <= 25:
+            post_nap_wait_active = True
 
     if not hist_mood_df.empty:
         hist_mood_df["ts_dt"] = pd.to_datetime(hist_mood_df["timestamp"], format="ISO8601", utc=True).dt.tz_convert(TZ)
@@ -2080,7 +2163,7 @@ def render_live_war_room():
     bedtime_feed_time_str = None
     bedtime_feed_done = False
     pre_nap_feed_time_str = None
-    next_feed_delta = f"100m check / {hunger_threshold}m feed" if is_overnight_hours else f"~{hunger_threshold}m cycle"
+    next_feed_delta = "5/3/3 rule" if (is_overnight_hours and st.session_state.ferber_enabled) else (f"100m check / {hunger_threshold}m feed" if is_overnight_hours else f"~{hunger_threshold}m cycle")
 
     if feed_recently_refused:
         next_feed_str = "Upon Waking"
@@ -2093,13 +2176,13 @@ def render_live_war_room():
                 bedtime_feed_done = True
                 night_gate_dt = last_feed_end_dt + timedelta(minutes=learned_night_feed_gap)
                 next_feed_str = night_gate_dt.strftime("%I:%M %p").lstrip("0")
-                next_feed_delta = "Bedtime feed done (100m check)"
+                next_feed_delta = "Bedtime feed done (5/3/3)" if st.session_state.ferber_enabled else "Bedtime feed done (100m check)"
             else:
                 feed_after_bedtime = True
-                bedtime_feed_dt = max(now, target_dt - timedelta(minutes=15))
+                bedtime_feed_dt = max(now, target_dt - timedelta(minutes=25 if st.session_state.ferber_enabled else 15))
                 bedtime_feed_time_str = bedtime_feed_dt.strftime("%I:%M %p").lstrip("0")
                 next_feed_str = f"~{bedtime_feed_time_str}"
-                next_feed_delta = "Offer bedtime feed (don't wake)"
+                next_feed_delta = "Finish 20–30m before crib" if st.session_state.ferber_enabled else "Offer bedtime feed (don't wake)"
         elif not fatigue_override and not is_overnight_hours and not active_sleep and target_dt and (target_dt - timedelta(minutes=15) <= next_feed_dt <= target_dt + timedelta(minutes=25)):
             pre_nap_dt = max(now, target_dt - timedelta(minutes=15))
             pre_nap_feed_time_str = pre_nap_dt.strftime("%I:%M %p").lstrip("0")
@@ -2137,7 +2220,9 @@ def render_live_war_room():
         learned_diaper_gap, mins_until_diaper, pre_nap_feed_time_str,
         bedtime_feed_time_str, bedtime_feed_done, post_feed_poop_check,
         fatigue_override, ww_screech_count, feed_recently_refused, breather_active,
-        m_debrief, e_debrief, now, day_cap
+        m_debrief, e_debrief, now, day_cap,
+        st.session_state.ferber_enabled, st.session_state.ferber_day, ferber_start_dt,
+        st.session_state.ferber_post_nap_wait_mins, post_nap_wait_active
     )
 
     # --- TOP HEADER & QUERY-PARAM AUTO-PARENT SELECTION ---
@@ -2177,7 +2262,65 @@ def render_live_war_room():
         if st.query_params.get("parent") != parent:
             st.query_params["parent"] = parent
 
-    # --- CLEAN TOP POPOVER SOLELY FOR EDITING / DELETING ALREADY-SAVED LOGS ---
+    # --- FERBER CONTROL BAR ---
+    with st.container(border=True):
+        fb_c1, fb_c2, fb_c3 = st.columns([2, 2, 2])
+        st.session_state.ferber_enabled = fb_c1.toggle("🌙 Ferber Mode", value=st.session_state.ferber_enabled)
+        if st.session_state.ferber_enabled:
+            st.session_state.ferber_day = fb_c2.selectbox(
+                "Ferber Day",
+                [1, 2, 3, 4, 5, 6, 7],
+                index=st.session_state.ferber_day - 1,
+                format_func=lambda d: f"Day {d} ({'/'.join(map(str, FERBER_SCHEDULES[d]))}m)",
+                label_visibility="collapsed"
+            )
+            st.session_state.ferber_post_nap_wait_mins = fb_c3.segmented_control(
+                "Post-nap wait",
+                [15, 20],
+                default=st.session_state.ferber_post_nap_wait_mins,
+                format_func=lambda m: f"{m}m wait",
+                selection_mode="single",
+                label_visibility="collapsed"
+            ) or 15
+
+            # Live Ferber Check-In Countdown
+            if ferber_start_dt and not active_sleep:
+                elapsed_f = max(0, int((now - ferber_start_dt).total_seconds() / 60))
+                ci_num, ci_gap, _, mins_left = get_ferber_checkins(elapsed_f, st.session_state.ferber_day)
+                st.warning(
+                    f"⏱️ **In Crib: {elapsed_f}m** (since {ferber_start_dt.strftime('%I:%M %p').lstrip('0')}) • "
+                    f"Check-In **#{ci_num}** ({ci_gap}m gap) in **{mins_left}m**"
+                )
+                fc_a, fc_b = st.columns(2)
+                if fc_a.button("✅ Logged Check-In", use_container_width=True):
+                    db.table("mood_logs").insert({
+                        "timestamp": now.isoformat(),
+                        "mood_tag": "Fussy / Bored",
+                        "mins_awake": mins_awake,
+                        "logged_by": parent,
+                        "action_taken": "Ferber Check-In"
+                    }).execute()
+                    st.toast(f"Check-In #{ci_num} logged!")
+                    st.rerun()
+                if fc_b.button("✖️ Cancel Ferber Timer", use_container_width=True):
+                    st.session_state.ferber_start_iso = None
+                    st.rerun()
+
+            # Automatic Post-Nap Wait Countdown (after short nap <45m)
+            elif post_nap_wait_active and last_end_dt and not active_sleep:
+                wait_goal = st.session_state.ferber_post_nap_wait_mins
+                wait_rem = max(0, wait_goal - mins_awake)
+                if wait_rem > 0:
+                    st.info(
+                        f"🕒 **Short Nap ({last_nap_mins}m) — Waiting to Resettle:** "
+                        f"**{wait_rem}m remaining** of {wait_goal}m wait (ends at {(last_end_dt + timedelta(minutes=wait_goal)).strftime('%I:%M %p').lstrip('0')})"
+                    )
+                else:
+                    st.error(
+                        f"⏰ **{wait_goal}m Post-Nap Wait Complete** ({mins_awake}m since {last_end_dt.strftime('%I:%M %p').lstrip('0')} wake-up) — go in and end the nap now."
+                    )
+
+    # --- CLEAN TOP POPOVER FOR EDITING / DELETING ALREADY-SAVED LOGS ---
     with top_r:
         with st.popover("✏️ Edit / Delete Log", use_container_width=True):
             edit_target = st.segmented_control(
@@ -2396,7 +2539,8 @@ def render_live_war_room():
         bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
         ww_fussy_count, ww_screech_count, fatigue_override, post_feed_poop_check,
         feed_recently_refused, breather_active, aborted_late_nap_today, aborted_current_ww,
-        aborted_time_str, live_night_sleep_mins, day_cap
+        aborted_time_str, live_night_sleep_mins, day_cap,
+        st.session_state.ferber_enabled, st.session_state.ferber_day, ferber_start_dt, tonight_first_start_dt
     ))
 
     debt_tag = f" • Recovery -10m WW trim ({m_debrief['quality']['badge']})" if sleep_debt_trim > 0 else (f" • Last Night: {m_debrief['quality']['badge']}" if m_debrief["n_total_mins"] > 0 else "")
@@ -2417,7 +2561,7 @@ def render_live_war_room():
             else:
                 st.toast("Push failed—verify NTFY_TOPIC in Streamlit Secrets.")
 
-    # --- 1) MORNING OVERNIGHT DEBRIEF (5:30 PM – 7:00 AM) & TODAY'S GAME PLAN ---
+    # --- 1) MORNING OVERNIGHT DEBRIEF ---
     with st.expander("🌅 Morning Overnight Debrief (5:30 PM – 7 AM) & Today's Game Plan", expanded=(6 <= now.hour < 12)):
         st.caption(f"Window covered: **{m_debrief['window_label']}** • Morning wake: **{m_debrief['morning_wake_str']}** (Bed: **{m_debrief['n_bed_str']}**)")
         m1, m2, m3 = st.columns(3)
@@ -2438,7 +2582,7 @@ def render_live_war_room():
         for adj_line in m_debrief["adjustments"]:
             st.markdown(f"  - {adj_line}")
 
-    # --- 2) EVENING DAYTIME DEBRIEF (7:00 AM – 5:30 PM) & TONIGHT'S GAME PLAN ---
+    # --- 2) EVENING DAYTIME DEBRIEF ---
     evening_expanded = (now.hour == 17 and now.minute >= 30) or (18 <= now.hour <= 21)
     with st.expander("🌙 Evening Daytime Debrief (7 AM – 5:30 PM) & Tonight's Game Plan", expanded=evening_expanded):
         st.caption(f"Window covered: **{e_debrief['window_label']}**")
@@ -2455,7 +2599,6 @@ def render_live_war_room():
         for plan_line in e_debrief["tonight_plan"]:
             st.markdown(f"  - {plan_line}")
 
-    # --- SESSION STATE FOR INLINE LOGGING DRAWERS ---
     if "active_drawer" not in st.session_state:
         st.session_state.active_drawer = None
     if "drawer_offset" not in st.session_state:
@@ -2468,7 +2611,7 @@ def render_live_war_room():
     # --- MAIN 2-COLUMN ACTION PANEL ---
     col_a, col_b = st.columns(2)
     with col_a:
-        st.caption("**Sleep (Live + Rescue / Abort)**")
+        st.caption("**Sleep (Live + Ferber + Rescue / Abort)**")
         if not active_sleep:
             default_sleep_val = "Night" if (now.hour > 17 or (now.hour == 17 and now.minute >= 30) or now.hour < 7 or aborted_late_nap_today) else "Nap"
             sleep_kind = st.segmented_control(
@@ -2478,11 +2621,23 @@ def render_live_war_room():
                 selection_mode="single",
                 label_visibility="collapsed"
             ) or default_sleep_val
+
+            if st.session_state.ferber_enabled and not ferber_start_dt:
+                if st.button("🛌 Placed in Crib (Start Ferber Timer)", use_container_width=True):
+                    st.session_state.ferber_start_iso = now.isoformat()
+                    st.rerun()
+
             if st.button("▶️ Fell Asleep Now", use_container_width=True, type="primary"):
+                note_str = ""
+                if ferber_start_dt:
+                    latency = max(0, int((now - ferber_start_dt).total_seconds() / 60))
+                    note_str = f"Ferber Day {st.session_state.ferber_day} latency: {latency}m"
+                    st.session_state.ferber_start_iso = None
                 db.table("sleep_logs").insert({
                     "sleep_type": sleep_kind,
                     "start_time": now.isoformat(),
-                    "logged_by": parent
+                    "logged_by": parent,
+                    "notes": note_str
                 }).execute()
                 st.session_state.active_drawer = None
                 st.rerun()
@@ -2556,7 +2711,6 @@ def render_live_war_room():
             open_drawer({"kind": "diaper", "diaper_type": "Wet + Dirty"})
             st.rerun()
 
-    # --- RIGHT COLUMN: CALVIN'S MOOD & PARENT ACTIONS / RESETS (1-TAP OFFSET DRAWER) ---
     with col_b:
         st.caption("**Calvin's Mood**")
         m_row1_l, m_row1_r = st.columns(2)
@@ -2626,7 +2780,6 @@ def render_live_war_room():
                 })
                 st.rerun()
 
-    # --- INLINE TIME ENTRY DRAWER ---
     drawer = st.session_state.active_drawer
     if drawer:
         with st.container(border=True):
@@ -2791,7 +2944,6 @@ def render_live_war_room():
                     st.session_state.active_drawer = None
                     st.rerun()
 
-    # --- HUCKLEBERRY-STYLE 7:00 AM -> 6:59 AM 24-HOUR VISUAL TIMELINE ---
     st.subheader("📊 24-Hour Visual Rhythm (7:00 AM – 6:59 AM)")
     hb_anchor = now.replace(hour=7, minute=0, second=0, microsecond=0)
     if now.hour < 7:
@@ -2813,7 +2965,6 @@ def render_live_war_room():
     )
     st.altair_chart(timeline_chart, use_container_width=True)
 
-    # --- 24-HOUR TIMELINE TABLES (LAST NIGHT + TODAY) ---
     st.subheader("Last 24h Sleep, Feed, Diaper & Mood Log")
 
     if not hist_sleep_df.empty:
@@ -2826,7 +2977,7 @@ def render_live_war_room():
             )
             cycle_sleep_view["Mins"] = cycle_sleep_view["dur"].astype(int)
             st.dataframe(
-                cycle_sleep_view[["Window", "sleep_type", "Mins", "rescued", "logged_by"]],
+                cycle_sleep_view[["Window", "sleep_type", "Mins", "rescued", "logged_by", "notes"]],
                 use_container_width=True,
                 hide_index=True
             )
@@ -2870,7 +3021,6 @@ def render_live_war_room():
     else:
         st.caption("No mood events logged in the last 24h.")
 
-    # --- 7-DAY PATTERN, RESCUE, CORRELATION CHARTS & CHECKUP EXPORT ---
     with st.expander("🧠 7-Day Pattern, Rescue, Charts & Checkup Export"):
         total_24h_hrs = round((live_day_sleep_mins + live_night_sleep_mins) / 60, 1)
         r1, r2, r3 = st.columns(3)
@@ -2967,7 +3117,6 @@ def render_live_war_room():
             if not fussy_rows.empty:
                 st.caption(f"Avg boredom/fuss onset: **{int(fussy_rows['mins_awake'].mean())}m** awake (before true sleepiness).")
 
-        # --- 1-TAP PEDIATRICIAN / CHECKUP CSV EXPORT ---
         st.divider()
         export_rows = []
         if not hist_sleep_df.empty:
@@ -2978,7 +3127,7 @@ def render_live_war_room():
                     "Stream": "Sleep",
                     "Type": r["sleep_type"],
                     "Duration_Mins": int(round(r["dur"])),
-                    "Detail": "Rescued" if r.get("rescued") else "Unrescued",
+                    "Detail": r.get("notes") or ("Rescued" if r.get("rescued") else "Unrescued"),
                     "Logged_By": r.get("logged_by", "")
                 })
         if not hist_feed_df.empty:
