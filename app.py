@@ -1254,7 +1254,7 @@ def evaluate_day_trajectory(
     gap_to_earliest_bed = int((earliest_bed_guard - last_end_dt).total_seconds() / 60)
 
     needs_bridge_nap = (
-        naps_today_count in (2, 3)
+        naps_today_count == 3
         and not aborted_late_nap_today
         and gap_to_earliest_bed > 195
         and (now.hour < 16 or (now.hour == 16 and now.minute <= 15))
