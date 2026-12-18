@@ -142,6 +142,13 @@ def get_short_nap_ww_trim(last_nap_mins, is_bedtime=False):
             return -5
         return 0
 
+def get_dynamic_n3_clock_cap(asleep_mins, now_dt):
+    if asleep_mins < 20:
+        return now_dt.replace(hour=17, minute=0, second=0, microsecond=0), "5:00 PM"
+    if asleep_mins < 45:
+        return now_dt.replace(hour=16, minute=45, second=0, microsecond=0), "4:45 PM"
+    return now_dt.replace(hour=16, minute=30, second=0, microsecond=0), "4:30 PM"
+
 # --- AGE-CALIBRATED OVERNIGHT QUALITY SCORER (0–100 + HIGH / MEDIOCRE / LOW TIER) ---
 def score_overnight_quality(n_total_mins, n_longest_mins, n_wakes, n_awake_mins, n_false_start=False, age_months=5.0):
     if not n_total_mins or n_total_mins <= 0:
@@ -795,7 +802,7 @@ def build_evening_daytime_debrief(
             d_checkins_cnt = int((d_moods["action_taken"].fillna("").str.strip() == "Ferber Check-In").sum())
 
     tonight_plan = []
-    bed_display = target_val if ("Final Stretch" in pace_label or "Bedtime" in pace_label) else ("6:15 PM – 6:45 PM" if sleep_debt_trim > 0 else "6:30 PM – 7:15 PM")
+    bed_display = target_val if ("Final Stretch" in pace_label or "Bedtime" in pace_label) else ("6:30 PM – 7:00 PM" if sleep_debt_trim > 0 else "6:45 PM – 7:30 PM")
     if d_aborted_cnt >= 1 and d_nap_count == 3:
         tonight_plan.append(
             f"**3-Nap Early Bedtime Pivot Active ({d_aborted_cnt}x Aborted Nap):** Skipping Nap #4 today—aim for an early bedtime around **{bed_display}** to prevent overtiredness."
@@ -897,7 +904,6 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
             learned_diaper_gap = max(85, min(165, int(pd.Series(d_gaps).median())))
             diaper_gap_learned = True
 
-    overtired_times = []
     aborted_7d_count = 0
     late_aborted_7d_count = 0
     natural_3nap_days_7d = 0
@@ -1084,7 +1090,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
         transition_metrics, feed_nap_scatter, personal_awake_goal
     )
 
-# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (DAY-SLEEP PRESSURE BOOST) ---
+# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR ---
 def evaluate_day_trajectory(
     active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins,
     last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now,
@@ -1117,10 +1123,11 @@ def evaluate_day_trajectory(
                 cap_time = start_dt + timedelta(minutes=max_cap)
                 pace = "3-Nap Pace (N1/N2 up to 120m)"
             else:
-                clock_345 = now.replace(hour=15, minute=45, second=0, microsecond=0)
-                dur_cap_dt = start_dt + timedelta(minutes=min(90, rem_budget))
-                cap_time = min(clock_345, dur_cap_dt) if clock_345 > start_dt else dur_cap_dt
-                pace = "3-Nap Final Nap (3:45 PM / 90m Cap)"
+                asleep_so_far = max(0, int((now - start_dt).total_seconds() / 60))
+                clock_cap, cap_label = get_dynamic_n3_clock_cap(asleep_so_far, now)
+                dur_cap_dt = start_dt + timedelta(minutes=rem_budget)
+                cap_time = min(clock_cap, dur_cap_dt) if clock_cap > start_dt else dur_cap_dt
+                pace = f"3-Nap Final Nap (Budget / {cap_label} Dynamic Cap)"
             return base_ww, "Max Cap", cap_time.strftime("%I:%M %p").lstrip("0"), pace, None
         return slot_targets["bed"], "Morning Anchor", "~7:00 AM", "Overnight Sleep", None
 
@@ -1169,7 +1176,7 @@ def evaluate_day_trajectory(
         and not natural_3nap_complete
         and (day_awake_mins < 420 or needs_bridge_nap)
     )
-    cutoff_dt = now.replace(hour=16, minute=35, second=0, microsecond=0) if allow_late_bridge else now.replace(hour=15, minute=45, second=0, microsecond=0)
+    cutoff_dt = now.replace(hour=16, minute=45, second=0, microsecond=0) if allow_late_bridge else now.replace(hour=16, minute=30, second=0, microsecond=0)
 
     if (
         aborted_late_nap_today
@@ -1251,19 +1258,27 @@ def get_recommendation(
             current_nap_num = naps_today_count + 1
             feed_after_wake = " • **Offer feed upon waking**" if (mins_until_feed is not None and mins_until_feed <= 45) else (f" • Next feed: **{next_feed_str}**" if next_feed_str != "Log feed" else "")
             if current_nap_num >= 4 and asleep_mins >= 20:
-                return f"⏰ **WAKE HIM NOW (20m Bridge Cap):** End this 4th catnap now so bedtime stays locked around 6:30–7:00 PM.{feed_after_wake}"
+                return f"⏰ **WAKE HIM NOW (20m Bridge Cap):** End this 4th catnap now so bedtime stays locked around 7:00 PM.{feed_after_wake}"
             if current_nap_num in (1, 2) and asleep_mins >= 120:
                 return f"⏰ **WAKE HIM NOW (120m Morning Cap):** Nap #{current_nap_num} hit 2 full hours. Wake gently to leave budget for afternoon sleep.{feed_after_wake}"
-            if current_nap_num == 3 and (asleep_mins >= 90 or (now.hour == 15 and now.minute >= 45) or now.hour >= 16):
-                return f"⏰ **WAKE HIM NOW (N3 Cutoff):** End Nap #3 now (90m / 3:45 PM cap) so bedtime stays locked in.{feed_after_wake}"
+            if current_nap_num == 3:
+                dyn_cap_dt, dyn_cap_lbl = get_dynamic_n3_clock_cap(asleep_mins, now)
+                if now >= dyn_cap_dt:
+                    return f"⏰ **WAKE HIM NOW ({dyn_cap_lbl} Dynamic Cutoff):** End Nap #3 now so bedtime lands around 7:00 PM.{feed_after_wake}"
             if total_day_mins + asleep_mins >= (day_cap - 5):
                 return f"🛑 **WAKE HIM NOW:** Total day sleep hit ~{fmt_hm(day_cap)}. Wake him gently now to prevent a split night.{feed_after_wake}"
 
+            if current_nap_num == 3:
+                _, dyn_cap_lbl = get_dynamic_n3_clock_cap(asleep_mins, now)
+                cap_note = f"budget / {dyn_cap_lbl} dynamic cap"
+            elif current_nap_num in (1, 2):
+                cap_note = "uncapped up to 120m"
+            else:
+                cap_note = "capped at 20m"
+
             if ferber_enabled:
-                cap_note = "uncapped up to 120m" if current_nap_num in (1, 2) else ("capped at 20m" if current_nap_num >= 4 else "capped at 3:45 PM / 90m")
                 return f"💤 **Nap #{current_nap_num} Running ({asleep_mins}m • Ferber Mode):** Leave him undisturbed ({cap_note}). If he wakes under 45m, use the post-nap 15–20m wait timer.{feed_after_wake}"
 
-            cap_note = "uncapped up to 120m" if current_nap_num in (1, 2) else ("capped at 20m" if current_nap_num >= 4 else "capped at 3:45 PM / 90m")
             return f"💤 **Nap #{current_nap_num} Running ({asleep_mins}m):** Leave him undisturbed ({cap_note}).{feed_after_wake}"
         else:
             total_hrs_asleep = round(max(asleep_mins, live_night_sleep_mins) / 60, 1)
@@ -1492,14 +1507,16 @@ def evaluate_and_send_pushes(
                 tags="alarm_clock",
                 dedup_key=f"cap_120m_{anchor_key}"
             )
-        elif current_nap_num == 3 and (asleep_mins >= 90 or (now.hour == 15 and now.minute >= 45) or now.hour >= 16):
-            send_ntfy_alert(
-                "Wake Calvin Now (N3 Cutoff)",
-                f"Nap #3 reached the 3:45 PM / 90m cutoff. Wake gently so bedtime stays on track.",
-                priority="high",
-                tags="alarm_clock",
-                dedup_key=f"cap_n3_{anchor_key}"
-            )
+        elif current_nap_num == 3:
+            dyn_cap_dt, dyn_cap_lbl = get_dynamic_n3_clock_cap(asleep_mins, now)
+            if now >= dyn_cap_dt:
+                send_ntfy_alert(
+                    f"Wake Calvin Now ({dyn_cap_lbl} Dynamic Cutoff)",
+                    f"Nap #3 reached the {dyn_cap_lbl} dynamic cutoff. Wake gently so bedtime lands around 7:00 PM.",
+                    priority="high",
+                    tags="alarm_clock",
+                    dedup_key=f"cap_n3_{anchor_key}"
+                )
         elif total_day_mins + asleep_mins >= (day_cap - 5):
             send_ntfy_alert(
                 "Wake Calvin Now (Daily Sleep Cap)",
