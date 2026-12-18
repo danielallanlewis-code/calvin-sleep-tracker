@@ -1168,7 +1168,7 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
         transition_metrics, feed_nap_scatter, personal_awake_goal
     )
 
-# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (NO 2-NAP JUMPS + BRIDGE PROTECTION) ---
+# --- 24-HOUR DAY & OVERNIGHT TRAJECTORY PREDICTOR (NO 2-NAP JUMPS + BRIDGE + DAY-SLEEP PRESSURE BOOST) ---
 def evaluate_day_trajectory(
     active_sleep, last_wake, last_end_dt, naps_today_count, last_nap_mins,
     last_nap_rescued, total_day_mins, day_awake_mins, slot_targets, now,
@@ -1268,10 +1268,17 @@ def evaluate_day_trajectory(
         bed_ww = slot_targets["bed"]
         short_nap_trim = get_short_nap_ww_trim(last_nap_mins, is_bedtime=True) if naps_today_count >= 1 else 0
 
+        # Boost final WW when uncapped N1/N2 fill up the day sleep tank
+        day_pressure_boost = 0
+        if total_day_mins >= 180:
+            day_pressure_boost = 20
+        elif total_day_mins >= 150:
+            day_pressure_boost = 10
+
         if aborted_late_nap_today:
-            bed_ww = max(145, bed_ww + 10)
+            bed_ww = max(145, bed_ww + 10 + day_pressure_boost)
         else:
-            bed_ww = max(105, bed_ww + short_nap_trim + rescue_fail_trim - sleep_debt_trim)
+            bed_ww = max(105, bed_ww + short_nap_trim + day_pressure_boost + rescue_fail_trim - sleep_debt_trim)
 
         proj_bed = last_end_dt + timedelta(minutes=bed_ww)
         if short_nap_trim <= -20 or aborted_late_nap_today or (natural_3nap_complete and total_day_mins < 140):
@@ -1283,7 +1290,13 @@ def evaluate_day_trajectory(
         latest_bed = now.replace(hour=20, minute=30, second=0, microsecond=0)
         proj_bed = max(earliest_bed, min(latest_bed, proj_bed))
         effective_bed_ww = max(bed_ww, int((proj_bed - last_end_dt).total_seconds() / 60))
-        trim_label = f" ({short_nap_trim}m short-nap trim)" if short_nap_trim < 0 and not aborted_late_nap_today else ""
+
+        adj_parts = []
+        if short_nap_trim < 0 and not aborted_late_nap_today:
+            adj_parts.append(f"{short_nap_trim}m short-nap")
+        if day_pressure_boost > 0:
+            adj_parts.append(f"+{day_pressure_boost}m day-sleep pressure")
+        trim_label = f" ({', '.join(adj_parts)})" if adj_parts else ""
         pace_label = f"{naps_today_count}-Nap Day (Final Stretch{trim_label})"
         return effective_bed_ww, "Target Bedtime", proj_bed.strftime("%I:%M %p").lstrip("0"), pace_label, proj_bed
 
