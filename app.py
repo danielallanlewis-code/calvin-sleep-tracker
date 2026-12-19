@@ -1277,10 +1277,15 @@ def get_recommendation(
                 dyn_cap_dt, dyn_cap_lbl = get_dynamic_n3_clock_cap(asleep_mins, now)
                 if now >= dyn_cap_dt:
                     return f"⏰ **WAKE HIM NOW ({dyn_cap_lbl} Dynamic Cutoff):** End Nap #3 now so bedtime lands around 7:00 PM.{feed_after_wake}"
-            if total_day_mins + asleep_mins >= (day_cap - 5):
+            is_bridge_nap = (current_nap_num >= 4) or (current_nap_num == 3 and total_day_mins >= day_cap - 15)
+            if not is_bridge_nap and total_day_mins + asleep_mins >= (day_cap - 5):
                 return f"🛑 **WAKE HIM NOW:** Total day sleep hit ~{fmt_hm(day_cap)}. Wake him gently now to prevent a split night.{feed_after_wake}"
+            if is_bridge_nap and asleep_mins >= 20:
+                return f"⏰ **WAKE HIM NOW (20m Bridge Cap):** End this micro-bridge catnap now so bedtime stays anchored.{feed_after_wake}"
 
-            if current_nap_num == 3:
+            if is_bridge_nap:
+                cap_note = "capped at 20m"
+            elif current_nap_num == 3:
                 _, dyn_cap_lbl = get_dynamic_n3_clock_cap(asleep_mins, now)
                 cap_note = f"budget / {dyn_cap_lbl} dynamic cap"
             elif current_nap_num in (1, 2):
@@ -1528,6 +1533,15 @@ def evaluate_and_send_pushes(
                     priority="high",
                     tags="alarm_clock",
                     dedup_key=f"cap_n3_{anchor_key}"
+                )
+        elif current_nap_num == 3 and total_day_mins >= (day_cap - 15):
+            if asleep_mins >= 20:
+                send_ntfy_alert(
+                    "Wake Calvin Now (20m Bridge Cap)",
+                    "Nap #3 micro-bridge hit 20m. Wake him gently now so bedtime stays anchored.",
+                    priority="high",
+                    tags="alarm_clock",
+                    dedup_key=f"cap_bridge_{anchor_key}"
                 )
         elif total_day_mins + asleep_mins >= (day_cap - 5):
             send_ntfy_alert(
