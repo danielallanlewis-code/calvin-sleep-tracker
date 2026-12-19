@@ -149,7 +149,7 @@ def get_dynamic_n3_clock_cap(asleep_mins, now_dt):
         return now_dt.replace(hour=16, minute=45, second=0, microsecond=0), "4:45 PM"
     return now_dt.replace(hour=16, minute=30, second=0, microsecond=0), "4:30 PM"
 
-# --- AGE-CALIBRATED OVERNIGHT QUALITY SCORER (0–100 + HIGH / MEDIOCRE / LOW TIER) ---
+# --- AGE-CALIBRATED OVERNIGHT QUALITY SCORER (0–100 + HIGH / GOOD / LOW TIER) ---
 def score_overnight_quality(n_total_mins, n_longest_mins, n_wakes, n_awake_mins, n_false_start=False, age_months=5.0):
     if not n_total_mins or n_total_mins <= 0:
         return {
@@ -179,9 +179,12 @@ def score_overnight_quality(n_total_mins, n_longest_mins, n_wakes, n_awake_mins,
     if score >= 78:
         tier = "High Quality"
         badge = "🟢 High"
+    elif score >= 65:
+        tier = "Good / Improving"
+        badge = "🟡 Good"
     elif score >= 55:
-        tier = "Mediocre Quality"
-        badge = "🟡 Mediocre"
+        tier = "Fair Quality"
+        badge = "🟡 Fair"
     else:
         tier = "Low Quality"
         badge = "🔴 Low"
@@ -686,7 +689,7 @@ def build_morning_overnight_debrief(
                 else f"overnight sleep scored **{qual['score']}/100 ({qual['tier']})** ({qual['reason'].rstrip('.')})"
             )
             adjustments.append(
-                f"**Recovery Trim Active (-{sleep_debt_trim}m WWs):** Although quantity was {fmt_hm(n_total_mins)}, {trigger_desc}—"
+                f"**Recovery Trim Active (-{sleep_debt_trim}m WWs):** {trigger_desc}—"
                 f"so today's wake windows are trimmed by **{sleep_debt_trim}m** (targeting **~{fmt_hm(dynamic_awake_goal)}** awake) and N1/N2 are uncapped up to **120m**."
             )
         else:
@@ -1144,10 +1147,16 @@ def evaluate_day_trajectory(
         if last_wake and last_wake["sleep_type"] == "Night" and last_sleep_dur <= 45 and (now.hour > 17 or (now.hour == 17 and now.minute >= 30)):
             return 45, "Night Mode", "False Start", "Overnight Wake", None
         if 4 <= now.hour < 7:
-            return 30, "Snooze Goal", "Hold till 6:45 AM", "Early Rising Zone", None
+            return 30, "Snooze Goal", "Hold till 6:30 AM", "Early Rising Zone", None
         return 60, "Night Mode", "Night Sleep", "Overnight Wake", None
 
-    ideal_nap_dt = last_end_dt + timedelta(minutes=base_ww)
+    # --- 6:30 AM DESIRED WAKE TIME FLOOR FOR NAP #1 ---
+    anchor_dt = last_end_dt
+    if naps_today_count == 0:
+        dwt_630 = now.replace(hour=6, minute=30, second=0, microsecond=0)
+        if anchor_dt < dwt_630:
+            anchor_dt = dwt_630
+    ideal_nap_dt = anchor_dt + timedelta(minutes=base_ww)
     rem_budget = max(0, day_cap - total_day_mins)
 
     earliest_bed_guard = now.replace(hour=18, minute=15 if sleep_debt_trim > 0 else 30, second=0, microsecond=0)
@@ -1224,7 +1233,7 @@ def evaluate_day_trajectory(
         latest_bridge_dt = now.replace(hour=16, minute=15, second=0, microsecond=0)
         if ideal_nap_dt > latest_bridge_dt:
             ideal_nap_dt = latest_bridge_dt
-            base_ww = max(95, int((ideal_nap_dt - last_end_dt).total_seconds() / 60))
+            base_ww = max(95, int((ideal_nap_dt - anchor_dt).total_seconds() / 60))
 
     total_midday_adj = midday_short_trim + rescue_fail_trim
     adj_tag = f" ({total_midday_adj}m trim)" if total_midday_adj < 0 else ""
@@ -1284,7 +1293,7 @@ def get_recommendation(
             total_hrs_asleep = round(max(asleep_mins, live_night_sleep_mins) / 60, 1)
             night_feed_note = " • 5/3/3 feed rule active" if ferber_enabled else ""
             if 4 <= now.hour < 7:
-                return f"🌅 **Morning Snooze Stretch ({total_hrs_asleep}h total night sleep):** Hold in the dark until **6:45–7:00 AM**; log wake-up at or after 6:30 AM to anchor today."
+                return f"🌅 **Morning Snooze Stretch ({total_hrs_asleep}h total night sleep):** Hold in the dark until **6:30–7:00 AM**; log wake-up at or after 6:30 AM to anchor today."
             if asleep_mins <= 45 and (now.hour > 17 or (now.hour == 17 and now.minute >= 30)):
                 return f"🌙 **Night Sleep Started ({asleep_mins}m):** Watch the 35–45m mark. If he wakes, use Ferber check-ins (no feeding)."
             return f"💤 **Night Sleep Active ({total_hrs_asleep}h / {asleep_mins}m current stretch):** Hold steady—do not wake to feed.{night_feed_note}"
@@ -1311,7 +1320,7 @@ def get_recommendation(
                 or (mins_since_bed >= 300 and mins_since_feed is None)
             )
             if 4 <= now.hour < 7:
-                return f"🌄 **Early Rising Lockout ({now.strftime('%I:%M %p').lstrip('0')}):** Use Ferber check-ins in pitch darkness—do not start the day until **6:45 AM**."
+                return f"🌄 **Early Rising Lockout ({now.strftime('%I:%M %p').lstrip('0')}):** Use Ferber check-ins in pitch darkness—do not start the day until **6:30 AM**."
             if feed_eligible:
                 return f"🍼 **5/3/3 FEED WINDOW OPEN ({fmt_hm(mins_since_bed)} past bedtime / {mins_since_feed}m since last feed):** Nurse in the dark, then place back down **awake** and use Ferber check-ins if needed."
             sched = FERBER_SCHEDULES.get(ferber_day, [20, 20, 20])
@@ -1329,7 +1338,7 @@ def get_recommendation(
         if last_wake and last_wake["sleep_type"] == "Night" and last_sleep_dur <= 45 and (now.hour > 17 or (now.hour == 17 and now.minute >= 30)):
             return f"⚡ **False Start ({last_sleep_dur}m stretch): Dark Soothe Only:** Rock/pat in pitch darkness until back asleep."
         if 4 <= now.hour < 7:
-            return f"🌄 **Early Rising Lockout ({now.strftime('%I:%M %p').lstrip('0')}):** Hold in total darkness until **6:45 AM**."
+            return f"🌄 **Early Rising Lockout ({now.strftime('%I:%M %p').lstrip('0')}):** Hold in total darkness until **6:30 AM**."
         return f"🌙 **Overnight Wake ({mins_awake}m awake):** Keep lights off and settle back to sleep."
 
     # --- DAYTIME STATUS FOOTER ---
@@ -2653,7 +2662,7 @@ def render_live_war_room():
             avg_longest = round(on_df["longest_stretch"].mean() / 60, 1)
             avg_q = int(round(on_df["quality_score"].dropna().mean())) if not on_df["quality_score"].dropna().empty else 0
             avg_eff = int(round(on_df["efficiency"].dropna().mean())) if not on_df["efficiency"].dropna().empty else 0
-            q_lbl = "🟢 High" if avg_q >= 78 else ("🟡 Mediocre" if avg_q >= 55 else "🔴 Low")
+            q_lbl = "🟢 High" if avg_q >= 78 else ("🟡 Good" if avg_q >= 65 else ("🟡 Fair" if avg_q >= 55 else "🔴 Low"))
 
             o1, o2, o3 = st.columns(3)
             o1.metric("7-Day Night Quality", f"{q_lbl} ({avg_q})", delta=f"Avg {avg_eff}% efficiency")
