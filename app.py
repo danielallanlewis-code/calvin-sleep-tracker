@@ -1163,7 +1163,7 @@ def evaluate_day_trajectory(
     gap_to_earliest_bed = int((earliest_bed_guard - last_end_dt).total_seconds() / 60)
 
     needs_bridge_nap = (
-        naps_today_count == 3
+        naps_today_count in (2, 3)
         and not aborted_late_nap_today
         and gap_to_earliest_bed > 195
         and (now.hour < 16 or (now.hour == 16 and now.minute <= 15))
@@ -1241,7 +1241,10 @@ def evaluate_day_trajectory(
     if naps_today_count < 2:
         base_pace = "3-Nap Pace" if (last_nap_mins >= 45 or naps_today_count == 0) else "4-Nap Watch (Short N1)"
     elif naps_today_count == 2:
-        base_pace = "3-Nap Day" if total_day_mins >= 95 else "4-Nap Bridge Day"
+        if needs_bridge_nap and rem_budget < 15:
+            base_pace = "3-Nap Micro-Bridge (15–20m Cap)"
+        else:
+            base_pace = "3-Nap Day" if total_day_mins >= 95 else "4-Nap Bridge Day"
     else:
         base_pace = "4-Nap Micro-Bridge (15–20m Cap)" if needs_bridge_nap else "4-Nap Catnap Bridge"
     pace_label = f"{base_pace}{adj_tag}"
