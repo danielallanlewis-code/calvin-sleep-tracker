@@ -391,19 +391,19 @@ def classify_feed(start_dt, end_dt, learned_full_mins=4, is_overnight=False):
         return "Full Feed", dur_mins
     return "Top-Off / Snack", dur_mins
 
-# --- HUCKLEBERRY-STYLE 7:00 AM TO 6:59 AM VISUAL TIMELINE BUILDER ---
+# --- HUCKLEBERRY-STYLE 6:30 AM TO 6:29 AM VISUAL TIMELINE BUILDER ---
 def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df, mood_df, active_sleep, now):
-    day_end_dt = win_start + timedelta(hours=10, minutes=30)
+    day_end_dt = win_start + timedelta(hours=11)
     bg_df = pd.DataFrame([
         {
             "x0": win_start.isoformat(),
             "x1": day_end_dt.isoformat(),
-            "zone": "Day Hours (7 AM – 5:30 PM)"
+            "zone": "Day Hours (6:30 AM – 5:29 PM)"
         },
         {
             "x0": day_end_dt.isoformat(),
             "x1": win_end.isoformat(),
-            "zone": "Night Hours (5:30 PM – 7 AM)"
+            "zone": "Night Hours (5:30 PM – 6:29 AM)"
         }
     ])
 
@@ -507,7 +507,7 @@ def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df,
                 scale=x_scale,
                 axis=alt.Axis(
                     values=tick_vals,
-                    format="%-I %p",
+                    format="%-I:%M %p",
                     title=None,
                     labelColor="#cbd5e1",
                     gridColor="#334155",
@@ -523,7 +523,7 @@ def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df,
             color=alt.Color(
                 "Zone:N",
                 scale=alt.Scale(
-                    domain=["Day Hours (7 AM – 5:30 PM)", "Night Hours (5:30 PM – 7 AM)"],
+                    domain=["Day Hours (6:30 AM – 5:29 PM)", "Night Hours (5:30 PM – 6:29 AM)"],
                     range=["#252b37", "#121722"]
                 ),
                 legend=alt.Legend(orient="bottom", title=None, labelColor="#cbd5e1", columns=2)
@@ -603,15 +603,15 @@ def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df,
     )
     return chart
 
-# --- MORNING OVERNIGHT DEBRIEF (5:30 PM – 7:00 AM) & TODAY'S GAME PLAN ---
+# --- MORNING OVERNIGHT DEBRIEF (5:30 PM – 6:29 AM) & TODAY'S GAME PLAN ---
 def build_morning_overnight_debrief(
     now, sleep_df, feed_df, diaper_df, mood_df, active_sleep,
     slot_targets, sleep_debt_trim, best_calm_act, best_bored_act,
     learned_day_feed_gap, learned_diaper_gap, morning_wake_str, dev_profile, dynamic_awake_goal
 ):
-    anchor_7am = now.replace(hour=7, minute=0, second=0, microsecond=0)
-    night_start = anchor_7am - timedelta(hours=13, minutes=30)
-    night_end = anchor_7am
+    anchor_630am = now.replace(hour=6, minute=30, second=0, microsecond=0)
+    night_start = anchor_630am - timedelta(hours=13)
+    night_end = anchor_630am
 
     n_total_mins = 0
     n_longest_mins = 0
@@ -714,7 +714,7 @@ def build_morning_overnight_debrief(
             f"**Daily Cadence:** Feeds paced at **~{learned_day_feed_gap}m** and diapers at **~{int(learned_diaper_gap * 0.85)}m**."
         )
 
-    window_label = f"{night_start.strftime('%b %d')} 5:30 PM – {night_end.strftime('%b %d')} 7:00 AM"
+    window_label = f"{night_start.strftime('%b %d')} 5:30 PM – {night_end.strftime('%b %d')} 6:29 AM"
     return {
         "window_label": window_label,
         "n_total_mins": n_total_mins,
@@ -731,16 +731,16 @@ def build_morning_overnight_debrief(
         "adjustments": adjustments
     }
 
-# --- EVENING DAYTIME DEBRIEF (7:00 AM – 5:30 PM) & TONIGHT'S GAME PLAN ---
+# --- EVENING DAYTIME DEBRIEF (6:30 AM – 5:29 PM) & TONIGHT'S GAME PLAN ---
 def build_evening_daytime_debrief(
     now, sleep_df, feed_df, diaper_df, mood_df, active_sleep,
     slot_targets, sleep_debt_trim, best_calm_act,
     learned_day_feed_gap, learned_night_feed_gap, target_val, pace_label, day_cap
 ):
-    day_start = now.replace(hour=7, minute=0, second=0, microsecond=0)
-    if now.hour < 7:
+    day_start = now.replace(hour=6, minute=30, second=0, microsecond=0)
+    if now < day_start:
         day_start -= timedelta(days=1)
-    day_end = day_start + timedelta(hours=10, minutes=30)
+    day_end = day_start + timedelta(hours=11)
 
     d_nap_count = 0
     d_nap_mins = 0
@@ -827,7 +827,7 @@ def build_evening_daytime_debrief(
         "**5/3/3 Overnight Rule (Ferber Mode):** Run check-ins for any wake-up before **5 hours** post-bedtime; subsequent feeds must be at least **3 hours** apart."
     )
 
-    window_label = f"{day_start.strftime('%b %d')} 7:00 AM – 5:30 PM"
+    window_label = f"{day_start.strftime('%b %d')} 6:30 AM – 5:29 PM"
     return {
         "window_label": window_label,
         "d_nap_count": d_nap_count,
@@ -919,12 +919,12 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
 
     updated_sleep = False
     recent_cutoff = now - timedelta(days=3)
-    today_sleep_day = (now - timedelta(hours=7)).date()
+    today_sleep_day = (now - timedelta(hours=6, minutes=30)).date()
     clean_day_awake_totals = []
 
     if not sleep_df.empty and len(sleep_df) >= 2:
         df = sleep_df.sort_values("start_dt").reset_index(drop=True)
-        df["sleep_day"] = (df["start_dt"] - timedelta(hours=7)).dt.date
+        df["sleep_day"] = (df["start_dt"] - timedelta(hours=6, minutes=30)).dt.date
         slot_samples = {1: [], 2: [], 3: [], "bed": []}
         recent_samples = {1: [], 2: [], 3: [], "bed": []}
         early_samples = {1: [], 2: [], 3: [], "bed": []}
@@ -987,10 +987,10 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
                 })
 
                 if day_val < today_sleep_day and not day_naps.empty:
-                    day_anchor_start = TZ.localize(datetime.combine(day_val, datetime.min.time())).replace(hour=7, minute=0)
+                    day_anchor_start = TZ.localize(datetime.combine(day_val, datetime.min.time())).replace(hour=6, minute=30)
                     morning_wakes = day_grp[(day_grp["sleep_type"] == "Night") & (day_grp["end_dt"] >= day_anchor_start - timedelta(minutes=30)) & (day_grp["end_dt"] <= day_anchor_start + timedelta(hours=3))]
                     wake_ref = morning_wakes.iloc[0]["end_dt"] if not morning_wakes.empty else (day_naps.iloc[0]["start_dt"] - timedelta(minutes=slot_targets[1]))
-                    evening_nights = day_grp[(day_grp["sleep_type"] == "Night") & (day_grp["start_dt"] >= day_anchor_start + timedelta(hours=10))]
+                    evening_nights = day_grp[(day_grp["sleep_type"] == "Night") & (day_grp["start_dt"] >= day_anchor_start + timedelta(hours=11))]
                     if not evening_nights.empty:
                         bed_ref = evening_nights.iloc[0]["start_dt"]
                         span_mins = int((bed_ref - wake_ref).total_seconds() / 60)
@@ -1132,7 +1132,7 @@ def evaluate_day_trajectory(
                 cap_time = min(clock_cap, dur_cap_dt) if clock_cap > start_dt else dur_cap_dt
                 pace = f"3-Nap Final Nap (Budget / {cap_label} Dynamic Cap)"
             return base_ww, "Max Cap", cap_time.strftime("%I:%M %p").lstrip("0"), pace, None
-        return slot_targets["bed"], "Morning Anchor", "~7:00 AM", "Overnight Sleep", None
+        return slot_targets["bed"], "Morning Anchor", "~6:30 AM", "Overnight Sleep", None
 
     if not last_end_dt:
         return base_ww, "Next Target", "Log wake time", "Awaiting Wake", None
@@ -1389,7 +1389,7 @@ def get_recommendation(
     if is_final_stretch:
         if mins_awake < target_ww - 15:
             feed_cmd = f" Offer a feed now ({mins_since_feed}m / {hunger_threshold}m cycle)." if is_hungry_due else ""
-            return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW • {pace_label}):** Start bath/wind-down in **{target_ww - 15 - mins_awake}m** (anchored for ~7:00 AM wake-up).{feed_cmd}{status_tail}"
+            return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW • {pace_label}):** Start bath/wind-down in **{target_ww - 15 - mins_awake}m** (anchored for ~6:30 AM wake-up).{feed_cmd}{status_tail}"
         needs_bed_diaper = (mins_since_diaper is not None) and (mins_since_diaper >= 45)
         diaper_cmd = " put on a fresh overnight diaper," if needs_bed_diaper else ""
         feed_routine_cmd = "" if bedtime_feed_done else " finish bedtime feed 20–30m before crib,"
@@ -1469,7 +1469,7 @@ def evaluate_and_send_pushes(
                 dedup_key=f"ferber_postnap_{last_end_dt.strftime('%Y%m%d_%H%M')}_{post_nap_wait_mins}"
             )
 
-    if now.hour == 7 and 0 <= now.minute <= 15 and m_debrief["n_total_mins"] > 0:
+    if now.hour == 6 and 30 <= now.minute <= 45 and m_debrief["n_total_mins"] > 0:
         q = m_debrief["quality"]
         send_ntfy_alert(
             f"Morning Debrief: {q['tier']} ({q['score']}/100)",
@@ -2261,7 +2261,7 @@ def render_live_war_room():
                 st.toast("Push failed—verify NTFY_TOPIC in Streamlit Secrets.")
 
     # --- 1) MORNING OVERNIGHT DEBRIEF ---
-    with st.expander("🌅 Morning Overnight Debrief (5:30 PM – 7 AM) & Today's Game Plan", expanded=(6 <= now.hour < 12)):
+    with st.expander("🌅 Morning Overnight Debrief (5:30 PM – 6:29 AM) & Today's Game Plan", expanded=(6 <= now.hour < 12)):
         st.caption(f"Window covered: **{m_debrief['window_label']}** • Morning wake: **{m_debrief['morning_wake_str']}** (Bed: **{m_debrief['n_bed_str']}**)")
         m1, m2, m3 = st.columns(3)
         q_info = m_debrief["quality"]
@@ -2283,7 +2283,7 @@ def render_live_war_room():
 
     # --- 2) EVENING DAYTIME DEBRIEF ---
     evening_expanded = (now.hour == 17 and now.minute >= 30) or (18 <= now.hour <= 21)
-    with st.expander("🌙 Evening Daytime Debrief (7 AM – 5:30 PM) & Tonight's Game Plan", expanded=evening_expanded):
+    with st.expander("🌙 Evening Daytime Debrief (6:30 AM – 5:29 PM) & Tonight's Game Plan", expanded=evening_expanded):
         st.caption(f"Window covered: **{e_debrief['window_label']}**")
         e1, e2, e3 = st.columns(3)
         e_nap_label = f"{e_debrief['d_nap_count']} naps ({e_debrief['d_rescued_cnt']} rescued)" if e_debrief["d_rescued_cnt"] > 0 else f"{e_debrief['d_nap_count']} naps"
@@ -2540,18 +2540,18 @@ def render_live_war_room():
                     st.session_state.active_drawer = None
                     st.rerun()
 
-    st.subheader("📊 24-Hour Visual Rhythm (7:00 AM – 6:59 AM)")
-    hb_anchor = now.replace(hour=7, minute=0, second=0, microsecond=0)
-    if now.hour < 7:
+    st.subheader("📊 24-Hour Visual Rhythm (6:30 AM – 6:29 AM)")
+    hb_anchor = now.replace(hour=6, minute=30, second=0, microsecond=0)
+    if now < hb_anchor:
         hb_anchor -= timedelta(days=1)
 
     view_day = st.segmented_control(
         "Timeline Window:",
-        ["Current Cycle (7 AM – 6:59 AM)", "Previous Cycle (Yesterday)"],
-        default="Current Cycle (7 AM – 6:59 AM)",
+        ["Current Cycle (6:30 AM – 6:29 AM)", "Previous Cycle (Yesterday)"],
+        default="Current Cycle (6:30 AM – 6:29 AM)",
         selection_mode="single",
         label_visibility="collapsed"
-    ) or "Current Cycle (7 AM – 6:59 AM)"
+    ) or "Current Cycle (6:30 AM – 6:29 AM)"
     win_start = hb_anchor if "Current" in view_day else (hb_anchor - timedelta(days=1))
     win_end = win_start + timedelta(hours=23, minutes=59, seconds=59)
 
