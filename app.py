@@ -1294,7 +1294,8 @@ def get_recommendation(
                 cap_note = "capped at 20m"
 
             if ferber_enabled:
-                return f"💤 **Nap #{current_nap_num} Running ({asleep_mins}m • Ferber Mode):** Leave him undisturbed ({cap_note}). If he wakes under 45m, use the post-nap 15–20m wait timer.{feed_after_wake}"
+                wait_note = " End the nap when he wakes—no post-nap wait timer needed for a bridge catnap." if is_bridge_nap else " If he wakes under 45m, use the post-nap 15–20m wait timer."
+                return f"💤 **Nap #{current_nap_num} Running ({asleep_mins}m • Ferber Mode):** Leave him undisturbed ({cap_note}).{wait_note}{feed_after_wake}"
 
             return f"💤 **Nap #{current_nap_num} Running ({asleep_mins}m):** Leave him undisturbed ({cap_note}).{feed_after_wake}"
         else:
