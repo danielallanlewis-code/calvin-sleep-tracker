@@ -1896,7 +1896,17 @@ def render_live_war_room():
     pre_nap_feed_time_str = None
     next_feed_delta = "5/3/3 rule" if (is_overnight_hours and st.session_state.ferber_enabled) else f"~{hunger_threshold}m cycle"
 
-    if last_feed_end_dt:
+    if is_overnight_hours and st.session_state.ferber_enabled and tonight_first_start_dt:
+        five_hr_gate = tonight_first_start_dt + timedelta(hours=5)
+        if last_feed_end_dt and last_feed_end_dt > tonight_first_start_dt:
+            next_feed_dt = last_feed_end_dt + timedelta(hours=3)
+            next_feed_delta = "5/3/3 (3h gap)"
+        else:
+            next_feed_dt = five_hr_gate
+            next_feed_delta = "5/3/3 (5h post-bed)"
+        mins_until_feed = max(0, int(round((next_feed_dt - now).total_seconds() / 60)))
+        next_feed_str = "Eligible Now" if now >= next_feed_dt else next_feed_dt.strftime("%I:%M %p").lstrip("0")
+    elif last_feed_end_dt:
         next_feed_dt = last_feed_end_dt + timedelta(minutes=hunger_threshold)
         mins_until_feed = max(0, int(round((next_feed_dt - now).total_seconds() / 60)))
         if "Final Stretch" in pace_label and target_dt and next_feed_dt >= target_dt:
