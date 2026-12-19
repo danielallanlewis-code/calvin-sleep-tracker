@@ -383,7 +383,7 @@ def resolve_mobile_time(t_val, now_dt):
 
 def classify_feed(start_dt, end_dt, learned_full_mins=4, is_overnight=False):
     dur_mins = max(1, int(round((end_dt - start_dt).total_seconds() / 60)))
-    if is_overnight or start_dt.hour < 7:
+    if is_overnight or (start_dt.hour < 6 or (start_dt.hour == 6 and start_dt.minute < 30)):
         if dur_mins <= 3:
             return "Night Comfort / Snack", dur_mins
         return "Night Feed", dur_mins
@@ -1146,7 +1146,7 @@ def evaluate_day_trajectory(
 
         if last_wake and last_wake["sleep_type"] == "Night" and last_sleep_dur <= 45 and (now.hour > 17 or (now.hour == 17 and now.minute >= 30)):
             return 45, "Night Mode", "False Start", "Overnight Wake", None
-        if 4 <= now.hour < 7:
+        if 4 <= now.hour < 6 or (now.hour == 6 and now.minute < 30):
             return 30, "Snooze Goal", "Hold till 6:30 AM", "Early Rising Zone", None
         return 60, "Night Mode", "Night Sleep", "Overnight Wake", None
 
@@ -1292,7 +1292,7 @@ def get_recommendation(
         else:
             total_hrs_asleep = round(max(asleep_mins, live_night_sleep_mins) / 60, 1)
             night_feed_note = " • 5/3/3 feed rule active" if ferber_enabled else ""
-            if 4 <= now.hour < 7:
+            if 4 <= now.hour < 6 or (now.hour == 6 and now.minute < 30):
                 return f"🌅 **Morning Snooze Stretch ({total_hrs_asleep}h total night sleep):** Hold in the dark until **6:30–7:00 AM**; log wake-up at or after 6:30 AM to anchor today."
             if asleep_mins <= 45 and (now.hour > 17 or (now.hour == 17 and now.minute >= 30)):
                 return f"🌙 **Night Sleep Started ({asleep_mins}m):** Watch the 35–45m mark. If he wakes, use Ferber check-ins (no feeding)."
@@ -1319,7 +1319,7 @@ def get_recommendation(
                 (mins_since_feed is not None and mins_since_bed >= 300 and mins_since_feed >= 180)
                 or (mins_since_bed >= 300 and mins_since_feed is None)
             )
-            if 4 <= now.hour < 7:
+            if 4 <= now.hour < 6 or (now.hour == 6 and now.minute < 30):
                 return f"🌄 **Early Rising Lockout ({now.strftime('%I:%M %p').lstrip('0')}):** Use Ferber check-ins in pitch darkness—do not start the day until **6:30 AM**."
             if feed_eligible:
                 return f"🍼 **5/3/3 FEED WINDOW OPEN ({fmt_hm(mins_since_bed)} past bedtime / {mins_since_feed}m since last feed):** Nurse in the dark, then place back down **awake** and use Ferber check-ins if needed."
@@ -1337,7 +1337,7 @@ def get_recommendation(
             last_sleep_dur = int((ls_e - ls_s).total_seconds() / 60)
         if last_wake and last_wake["sleep_type"] == "Night" and last_sleep_dur <= 45 and (now.hour > 17 or (now.hour == 17 and now.minute >= 30)):
             return f"⚡ **False Start ({last_sleep_dur}m stretch): Dark Soothe Only:** Rock/pat in pitch darkness until back asleep."
-        if 4 <= now.hour < 7:
+        if 4 <= now.hour < 6 or (now.hour == 6 and now.minute < 30):
             return f"🌄 **Early Rising Lockout ({now.strftime('%I:%M %p').lstrip('0')}):** Hold in total darkness until **6:30 AM**."
         return f"🌙 **Overnight Wake ({mins_awake}m awake):** Keep lights off and settle back to sleep."
 
@@ -1657,11 +1657,11 @@ def render_live_war_room():
     last_wake_res = db.table("sleep_logs").select("*").not_.is_("end_time", "null").order("end_time", desc=True).limit(1).execute()
     last_wake = last_wake_res.data[0] if last_wake_res.data else None
 
-    today_start = now.replace(hour=7, minute=0, second=0, microsecond=0)
-    if now.hour < 7:
+    today_start = now.replace(hour=6, minute=30, second=0, microsecond=0)
+    if now < today_start:
         today_start -= timedelta(days=1)
 
-    cycle_start = today_start - timedelta(hours=13, minutes=30)
+    cycle_start = today_start - timedelta(hours=13, minutes=0)
     seven_days_ago_iso = (now - timedelta(days=7)).isoformat()
 
     hist_sleep_res = db.table("sleep_logs").select("*").gte("start_time", seven_days_ago_iso).not_.is_("end_time", "null").order("start_time", desc=False).execute()
@@ -1702,7 +1702,7 @@ def render_live_war_room():
             first_wake_dt = night_wakes.iloc[0]["end_dt"]
             morning_wake_str = first_wake_dt.strftime("%I:%M %p").lstrip("0")
 
-        prev_night_cutoff = today_start - timedelta(hours=13, minutes=30)
+        prev_night_cutoff = today_start - timedelta(hours=13, minutes=0)
         prev_night_sleeps = hist_sleep_df[
             (hist_sleep_df["sleep_type"] == "Night")
             & (hist_sleep_df["start_dt"] >= prev_night_cutoff)
@@ -1727,7 +1727,7 @@ def render_live_war_room():
             last_nap_rescued = bool(today_naps.iloc[-1]["rescued"])
             naps_today_count = len(today_naps)
 
-        evening_night_cutoff = today_start + timedelta(hours=10, minutes=30)
+        evening_night_cutoff = today_start + timedelta(hours=11, minutes=0)
         tonight_sleeps = hist_sleep_df[(hist_sleep_df["sleep_type"] == "Night") & (hist_sleep_df["start_dt"] >= evening_night_cutoff)].sort_values("start_dt")
         if not tonight_sleeps.empty:
             tonight_has_started = True
@@ -1741,7 +1741,7 @@ def render_live_war_room():
         if not tonight_first_start_dt or act_night_start < tonight_first_start_dt:
             tonight_first_start_dt = act_night_start
 
-    is_overnight_hours = tonight_has_started or (now.hour < 7)
+    is_overnight_hours = tonight_has_started or (now.hour < 6 or (now.hour == 6 and now.minute < 30))
 
     mins_awake = 0
     last_end_dt = None
@@ -2312,7 +2312,7 @@ def render_live_war_room():
     with col_a:
         st.caption("**Sleep (Live + Ferber + Rescue / Abort)**")
         if not active_sleep:
-            default_sleep_val = "Night" if (now.hour > 17 or (now.hour == 17 and now.minute >= 30) or now.hour < 7 or aborted_late_nap_today) else "Nap"
+            default_sleep_val = "Night" if (now.hour > 17 or (now.hour == 17 and now.minute >= 30) or now.hour < 6 or (now.hour == 6 and now.minute < 30) or aborted_late_nap_today) else "Nap"
             sleep_kind = st.segmented_control(
                 "Sleep Type",
                 ["Nap", "Night"],
