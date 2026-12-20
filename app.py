@@ -1139,9 +1139,10 @@ def evaluate_day_trajectory(
             else:
                 asleep_so_far = max(0, int((now - start_dt).total_seconds() / 60))
                 clock_cap, cap_label = get_dynamic_n3_clock_cap(asleep_so_far, now)
-                dur_cap_dt = start_dt + timedelta(minutes=rem_budget)
-                cap_time = min(clock_cap, dur_cap_dt) if clock_cap > start_dt else dur_cap_dt
-                pace = f"3-Nap Final Nap (Budget / {cap_label} Dynamic Cap)"
+                # 45-minute full-cycle floor on non-bridge Nap #3 before enforcing daily cap
+                min_cycle_cap = start_dt + timedelta(minutes=max(45, rem_budget))
+                cap_time = min(clock_cap, min_cycle_cap) if clock_cap > start_dt else min_cycle_cap
+                pace = f"3-Nap Final Nap (45m Floor / {cap_label} Cap)"
             return base_ww, "Max Cap", cap_time.strftime("%I:%M %p").lstrip("0"), pace, None
         return slot_targets["bed"], "Morning Anchor", "~6:30 AM", "Overnight Sleep", None
 
@@ -1272,7 +1273,8 @@ def get_recommendation(
     bedtime_feed_done, is_overnight_hours, pre_nap_feed_time_str,
     post_feed_poop_check, aborted_late_nap_today, aborted_current_ww=False,
     aborted_time_str=None, live_night_sleep_mins=0, day_cap=195,
-    ferber_enabled=False, ferber_day=1, ferber_start_dt=None, tonight_first_start_dt=None
+    ferber_enabled=False, ferber_day=1, ferber_start_dt=None, tonight_first_start_dt=None,
+    target_val=""
 ):
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
@@ -1289,18 +1291,19 @@ def get_recommendation(
                 if now >= dyn_cap_dt:
                     return f"⏰ **WAKE HIM NOW ({dyn_cap_lbl} Dynamic Cutoff):** End Nap #3 now so bedtime lands around 7:00 PM.{feed_after_wake}"
             is_bridge_nap = (current_nap_num >= 4) or (current_nap_num == 3 and total_day_mins >= day_cap - 15)
-            if not is_bridge_nap and total_day_mins + asleep_mins >= (day_cap - 5):
-                return f"🛑 **WAKE HIM NOW:** Total day sleep hit ~{fmt_hm(day_cap)}. Wake him gently now to prevent a split night.{feed_after_wake}"
+            # Enforce 45m minimum cycle on non-bridge Nap #3 before triggering the daily budget wake-up
+            hits_daily_cap = (total_day_mins + asleep_mins >= (day_cap - 5))
+            if not is_bridge_nap and hits_daily_cap and (current_nap_num != 3 or asleep_mins >= 45):
+                return f"🛑 **WAKE HIM NOW:** Total day sleep hit ~{fmt_hm(total_day_mins + asleep_mins)}. Wake him gently now to prevent a split night.{feed_after_wake}"
             if is_bridge_nap and asleep_mins >= 20:
                 return f"⏰ **WAKE HIM NOW (20m Bridge Cap):** End this micro-bridge catnap now so bedtime stays anchored.{feed_after_wake}"
 
             if is_bridge_nap:
-                cap_note = "capped at 20m"
+                cap_note = f"capped at {target_val}" if target_val else "capped at 20m"
             elif current_nap_num == 3:
-                _, dyn_cap_lbl = get_dynamic_n3_clock_cap(asleep_mins, now)
-                cap_note = f"budget / {dyn_cap_lbl} dynamic cap"
+                cap_note = f"capped at {target_val}" if target_val else "45m full-cycle floor"
             elif current_nap_num in (1, 2):
-                cap_note = "uncapped up to 120m"
+                cap_note = f"capped at {target_val}" if target_val else "uncapped up to 120m"
             else:
                 cap_note = "capped at 20m"
 
@@ -1536,6 +1539,15 @@ def evaluate_and_send_pushes(
                 tags="alarm_clock",
                 dedup_key=f"cap_120m_{anchor_key}"
             )
+        elif current_nap_num == 3 and total_day_mins >= (day_cap - 15):
+            if asleep_mins >= 20:
+                send_ntfy_alert(
+                    "Wake Calvin Now (20m Bridge Cap)",
+                    "Nap #3 micro-bridge hit 20m. Wake him gently now so bedtime stays anchored.",
+                    priority="high",
+                    tags="alarm_clock",
+                    dedup_key=f"cap_bridge_{anchor_key}"
+                )
         elif current_nap_num == 3:
             dyn_cap_dt, dyn_cap_lbl = get_dynamic_n3_clock_cap(asleep_mins, now)
             if now >= dyn_cap_dt:
@@ -1546,14 +1558,13 @@ def evaluate_and_send_pushes(
                     tags="alarm_clock",
                     dedup_key=f"cap_n3_{anchor_key}"
                 )
-        elif current_nap_num == 3 and total_day_mins >= (day_cap - 15):
-            if asleep_mins >= 20:
+            elif asleep_mins >= 45 and total_day_mins + asleep_mins >= (day_cap - 5):
                 send_ntfy_alert(
-                    "Wake Calvin Now (20m Bridge Cap)",
-                    "Nap #3 micro-bridge hit 20m. Wake him gently now so bedtime stays anchored.",
+                    "Wake Calvin Now (Daily Sleep Cap)",
+                    f"Nap #3 reached 45m+ and daytime sleep hit ~{fmt_hm(total_day_mins + asleep_mins)}. Wake gently to protect tonight's sleep.",
                     priority="high",
                     tags="alarm_clock",
-                    dedup_key=f"cap_bridge_{anchor_key}"
+                    dedup_key=f"cap_day_{anchor_key}"
                 )
         elif total_day_mins + asleep_mins >= (day_cap - 5):
             send_ntfy_alert(
@@ -2269,7 +2280,8 @@ def render_live_war_room():
         feed_after_bedtime, bedtime_feed_time_str, bedtime_feed_done, is_overnight_hours,
         pre_nap_feed_time_str, post_feed_poop_check, aborted_late_nap_today, aborted_current_ww,
         aborted_time_str, live_night_sleep_mins, day_cap,
-        st.session_state.ferber_enabled, st.session_state.ferber_day, ferber_start_dt, tonight_first_start_dt
+        st.session_state.ferber_enabled, st.session_state.ferber_day, ferber_start_dt, tonight_first_start_dt,
+        target_val
     ))
 
     debt_tag = f" • Recovery -10m WW trim ({m_debrief['quality']['badge']})" if sleep_debt_trim > 0 else (f" • Last Night: {m_debrief['quality']['badge']}" if m_debrief["n_total_mins"] > 0 else "")
