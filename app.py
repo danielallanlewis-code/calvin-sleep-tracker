@@ -1792,7 +1792,8 @@ def render_live_war_room():
         mins_awake = max(0, int((now - last_end_dt).total_seconds() / 60))
         if last_wake["sleep_type"] == "Nap" and mins_awake <= 35:
             can_rescue_last_nap = True
-        if last_wake["sleep_type"] == "Nap" and 0 < last_nap_mins < 45 and mins_awake <= 25:
+        is_final_or_capped = (total_day_mins >= day_cap - 15) or (naps_today_count >= 3 and now.hour >= 15)
+        if last_wake["sleep_type"] == "Nap" and 0 < last_nap_mins < 45 and mins_awake <= 25 and not is_final_or_capped:
             post_nap_wait_active = True
 
     if not hist_mood_df.empty:
