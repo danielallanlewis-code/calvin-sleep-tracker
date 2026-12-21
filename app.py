@@ -1991,9 +1991,14 @@ def render_live_war_room():
         if "Final Stretch" in pace_label and target_dt and next_feed_dt >= target_dt:
             if mins_since_feed is not None and mins_since_feed <= 45:
                 bedtime_feed_done = True
-                night_gate_dt = last_feed_end_dt + timedelta(minutes=learned_night_feed_gap)
-                next_feed_str = night_gate_dt.strftime("%I:%M %p").lstrip("0")
-                next_feed_delta = "Bedtime feed done (5/3/3)" if st.session_state.ferber_enabled else "Bedtime feed done"
+                if st.session_state.ferber_enabled:
+                    night_gate_dt = target_dt + timedelta(hours=5)
+                    next_feed_str = f"~{night_gate_dt.strftime('%I:%M %p').lstrip('0')}"
+                    next_feed_delta = "5/3/3 (5h post-bed)"
+                else:
+                    night_gate_dt = last_feed_end_dt + timedelta(minutes=learned_night_feed_gap)
+                    next_feed_str = night_gate_dt.strftime("%I:%M %p").lstrip("0")
+                    next_feed_delta = "Bedtime feed done"
             else:
                 feed_after_bedtime = True
                 bedtime_feed_dt = max(now, target_dt - timedelta(minutes=25 if st.session_state.ferber_enabled else 15))
