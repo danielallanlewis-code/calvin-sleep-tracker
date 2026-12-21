@@ -1131,6 +1131,7 @@ def evaluate_day_trajectory(
     aborted_current_ww=False, dev_profile=None
 ):
     day_cap = dev_profile["day_cap"] if dev_profile else 195
+    age_months = dev_profile["age_months"] if dev_profile else 5.0
     next_nap_num = naps_today_count + 1
     bucket = 1 if next_nap_num == 1 else (2 if next_nap_num == 2 else 3)
     base_ww = slot_targets[bucket]
@@ -1163,7 +1164,7 @@ def evaluate_day_trajectory(
                 cap_time = min(clock_cap, min_cycle_cap) if clock_cap > start_dt else min_cycle_cap
                 pace = f"3-Nap Final Nap (45m Floor / {cap_label} Cap)"
             return base_ww, "Max Cap", cap_time.strftime("%I:%M %p").lstrip("0"), pace, None
-        return slot_targets["bed"], "Morning Anchor", "~6:30 AM", "Overnight Sleep", None
+        return slot_targets["bed"], "Morning Anchor", "6:30–7:00 AM", "Overnight Sleep", None
 
     if not last_end_dt:
         return base_ww, "Next Target", "Log wake time", "Awaiting Wake", None
@@ -1181,6 +1182,8 @@ def evaluate_day_trajectory(
             return 30, "Snooze Goal", "Hold till 6:30 AM", "Early Rising Zone", None
         return 60, "Night Mode", "Night Sleep", "Overnight Wake", None
 
+    # --- FLEXIBLE 6:30–7:00 AM MORNING WAKE ANCHOR ---
+    # 6:30 AM is the earliest anchor for Nap #1; waking between 6:30–7:00 AM floats naturally
     anchor_dt = last_end_dt
     if naps_today_count == 0:
         dwt_630 = now.replace(hour=6, minute=30, second=0, microsecond=0)
@@ -1240,9 +1243,13 @@ def evaluate_day_trajectory(
             bed_ww = max(105, bed_ww + short_nap_trim + day_pressure_boost + rescue_fail_trim - sleep_debt_trim)
 
         proj_bed = last_end_dt + timedelta(minutes=bed_ww)
+
+        # Allow a 6:00 PM early bedtime on a big-nap 2-nap day when under 6.5 months
+        # (prevents forcing a premature 3h 20m stretch while still allowing a natural 2-nap schedule at 6.5m+)
+        is_big_2nap_day = (naps_today_count == 2 and total_day_mins >= 150)
         if short_nap_trim <= -20 or aborted_late_nap_today or (natural_3nap_complete and total_day_mins < 140):
             earliest_bed = now.replace(hour=17, minute=45, second=0, microsecond=0)
-        elif natural_3nap_complete:
+        elif natural_3nap_complete or (is_big_2nap_day and age_months < 6.5):
             earliest_bed = now.replace(hour=18, minute=0, second=0, microsecond=0)
         else:
             earliest_bed = now.replace(hour=18, minute=15 if sleep_debt_trim > 0 else 30, second=0, microsecond=0)
@@ -1430,7 +1437,7 @@ def get_recommendation(
     if is_final_stretch:
         if mins_awake < target_ww - 15:
             feed_cmd = f" Offer a feed now ({mins_since_feed}m / {hunger_threshold}m cycle)." if is_hungry_due else ""
-            return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW • {pace_label}):** Start bath/wind-down in **{target_ww - 15 - mins_awake}m** (anchored for ~6:30 AM wake-up).{feed_cmd}{status_tail}"
+            return f"🌙 **HOLD UNTIL BEDTIME ROUTINE ({mins_awake}m / {target_ww}m WW • {pace_label}):** Start bath/wind-down in **{target_ww - 15 - mins_awake}m** (anchored for 6:30–7:00 AM wake-up).{feed_cmd}{status_tail}"
         needs_bed_diaper = (mins_since_diaper is not None) and (mins_since_diaper >= 45)
         diaper_cmd = " put on a fresh overnight diaper," if needs_bed_diaper else ""
         feed_routine_cmd = "" if bedtime_feed_done else " finish bedtime feed 20–30m before crib,"
@@ -2422,7 +2429,6 @@ def render_live_war_room():
                 nap_start_str = datetime.fromisoformat(last_wake["start_time"]).astimezone(TZ).strftime("%I:%M %p").lstrip("0")
                 r_col1, r_col2 = st.columns(2)
                 if r_col1.button(f"🔄 Rescue {nap_start_str}", use_container_width=True):
-                    # Auto-calculate awake gap between last wake-up and now and add to existing gap
                     prev_gap = parse_awake_gap(last_wake.get("notes", ""))
                     new_gap = max(0, int((now - last_end_dt).total_seconds() / 60))
                     total_gap = prev_gap + new_gap
