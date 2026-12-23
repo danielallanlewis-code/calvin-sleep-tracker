@@ -10,6 +10,7 @@ import re
 st.set_page_config(page_title="Calvin Sleep War Room", page_icon="🍼", layout="centered")
 TZ = pytz.timezone("America/New_York")
 CALVIN_DOB = date(2026, 7, 12)
+FERBER_START_DATE = date(2026, 12, 19)  # Dec 23, 2026 = Day 5; rolls at 6:30 AM
 
 # --- AWAKE GAP TAG HELPERS (NO DB SCHEMA CHANGE NEEDED) ---
 def parse_awake_gap(notes_str):
@@ -35,6 +36,12 @@ FERBER_SCHEDULES = {
     6: [15, 20, 20],
     7: [20, 20, 20],
 }
+
+def get_auto_ferber_day(now_dt):
+    # Roll over at 6:30 AM instead of midnight, capped permanently at Day 7
+    sleep_day = (now_dt - timedelta(hours=6, minutes=30)).date()
+    day_num = (sleep_day - FERBER_START_DATE).days + 1
+    return max(1, min(7, day_num))
 
 def get_ferber_checkins(elapsed_mins, day_num):
     schedule = FERBER_SCHEDULES.get(day_num, [20, 20, 20])
@@ -1705,12 +1712,13 @@ def render_live_war_room():
 
     if "ferber_enabled" not in st.session_state:
         st.session_state.ferber_enabled = True
-    if "ferber_day" not in st.session_state:
-        st.session_state.ferber_day = 1
     if "ferber_start_iso" not in st.session_state:
         st.session_state.ferber_start_iso = None
     if "ferber_post_nap_wait_mins" not in st.session_state:
         st.session_state.ferber_post_nap_wait_mins = 15
+
+    # Automatically advance Ferber day at 6:30 AM and cap permanently at Day 7
+    st.session_state.ferber_day = get_auto_ferber_day(now)
 
     ferber_start_dt = (
         datetime.fromisoformat(st.session_state.ferber_start_iso).astimezone(TZ)
@@ -2082,18 +2090,15 @@ def render_live_war_room():
         if st.query_params.get("parent") != parent:
             st.query_params["parent"] = parent
 
-    # --- FERBER CONTROL BAR ---
+    # --- FERBER CONTROL BAR (AUTO-ADVANCING DAY, LOCKED AT DAY 7) ---
     with st.container(border=True):
         fb_c1, fb_c2, fb_c3 = st.columns([2, 2, 2])
         st.session_state.ferber_enabled = fb_c1.toggle("🌙 Ferber Mode", value=st.session_state.ferber_enabled)
         if st.session_state.ferber_enabled:
-            st.session_state.ferber_day = fb_c2.selectbox(
-                "Ferber Day",
-                [1, 2, 3, 4, 5, 6, 7],
-                index=st.session_state.ferber_day - 1,
-                format_func=lambda d: f"Day {d} ({'/'.join(map(str, FERBER_SCHEDULES[d]))}m)",
-                label_visibility="collapsed"
-            )
+            cur_f_day = st.session_state.ferber_day
+            cur_f_sched = "/".join(map(str, FERBER_SCHEDULES[cur_f_day]))
+            day_suffix = "+" if cur_f_day >= 7 else ""
+            fb_c2.markdown(f"**Day {cur_f_day}{day_suffix}** (`{cur_f_sched}m`)")
             st.session_state.ferber_post_nap_wait_mins = fb_c3.segmented_control(
                 "Post-nap wait",
                 [15, 20],
