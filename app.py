@@ -300,6 +300,18 @@ def get_age_developmental_profile(now_dt):
     bed_base = lerp(m0[7], m1[7])
     day_cap = lerp(m0[8], m1[8])
 
+    # Dynamic minimum minute threshold for "Full Feed" vs "Top-Off / Snack" by age
+    if age_months < 2.0:
+        full_feed_mins = 10
+    elif age_months < 4.0:
+        full_feed_mins = 6
+    elif age_months < 6.0:
+        full_feed_mins = 4
+    elif age_months < 9.0:
+        full_feed_mins = 3
+    else:
+        full_feed_mins = 2
+
     slot_bases = {1: n1_base, 2: n2_base, 3: n3_base, "bed": bed_base}
     slot_bounds = {
         1: (max(90, n1_base - 10), n1_base + 20),
@@ -322,6 +334,7 @@ def get_age_developmental_profile(now_dt):
         "slot_bases": slot_bases,
         "slot_bounds": slot_bounds,
         "day_cap": day_cap,
+        "full_feed_mins": full_feed_mins,
     }
 
 # --- SIMPLE FAMILY PIN GATE ---
@@ -425,7 +438,7 @@ def resolve_mobile_time(t_val, now_dt):
 def classify_feed(start_dt, end_dt, learned_full_mins=4, is_overnight=False):
     dur_mins = max(1, int(round((end_dt - start_dt).total_seconds() / 60)))
     if is_overnight or (start_dt.hour < 6 or (start_dt.hour == 6 and start_dt.minute < 30)):
-        if dur_mins <= 3:
+        if dur_mins < learned_full_mins:
             return "Night Comfort / Snack", dur_mins
         return "Night Feed", dur_mins
     if dur_mins >= learned_full_mins:
@@ -946,9 +959,9 @@ def analyze_intelligence(sleep_df, mood_df, feed_df, diaper_df, now, dev_profile
             gap = (curr_f["start_dt"] - prev_f["end_dt"]).total_seconds() / 60
             if 60 <= gap <= 360:
                 if prev_f["feed_type"] not in {"Night Feed", "Night Comfort / Snack"} and (7 <= prev_f["end_dt"].hour < 21):
-                    if prev_f["feed_type"] == "Full Feed" or prev_f["dur"] >= 4:
+                    if prev_f["feed_type"] == "Full Feed" or prev_f["dur"] >= dev_profile["full_feed_mins"]:
                         day_gaps.append(gap)
-                elif prev_f["feed_type"] == "Night Feed" or prev_f["dur"] >= 4:
+                elif prev_f["feed_type"] == "Night Feed" or prev_f["dur"] >= dev_profile["full_feed_mins"]:
                     night_gaps.append(gap)
 
         if len(day_gaps) >= 3:
@@ -1752,6 +1765,7 @@ def render_live_war_room():
     now = datetime.now(TZ)
     dev_profile = get_age_developmental_profile(now)
     day_cap = dev_profile["day_cap"]
+    learned_full_mins = dev_profile["full_feed_mins"]
 
     if "ferber_enabled" not in st.session_state:
         st.session_state.ferber_enabled = True
@@ -1885,7 +1899,6 @@ def render_live_war_room():
     last_feed_start_dt = None
     last_feed_end_dt = None
     last_feed_str = "Not logged"
-    learned_full_mins = 4
     cycle_feed_count = 0
     cycle_feed_mins = 0
 
@@ -1899,7 +1912,7 @@ def render_live_war_room():
         last_feed_end_dt = latest_feed["end_dt"]
         last_feed_dur = int(round(latest_feed["dur"]))
         mins_since_feed = max(0, int((now - last_feed_end_dt).total_seconds() / 60))
-        last_feed_type = "Full Feed" if (last_feed_dur >= 4 and latest_feed["feed_type"] == "Top-Off / Snack") else latest_feed["feed_type"]
+        last_feed_type = "Full Feed" if (last_feed_dur >= learned_full_mins and latest_feed["feed_type"] == "Top-Off / Snack") else latest_feed["feed_type"]
         last_feed_str = f"{mins_since_feed}m ago ({last_feed_type}, {last_feed_dur}m)"
 
         cycle_feeds = hist_feed_df[hist_feed_df["end_dt"] >= cycle_start]
@@ -2014,9 +2027,9 @@ def render_live_war_room():
     elif aborted_current_ww and "Sweet Spot" in target_label:
         target_delta = f"-10m aborted ({aborted_time_str})" if aborted_time_str else "-10m aborted rescue"
 
-    if last_feed_type == "Night Comfort / Snack" or (is_overnight_hours and 0 < last_feed_dur <= 3):
+    if last_feed_type == "Night Comfort / Snack" or (is_overnight_hours and 0 < last_feed_dur < learned_full_mins):
         hunger_threshold = 45
-    elif last_feed_type == "Top-Off / Snack" or (not is_overnight_hours and 0 < last_feed_dur <= 3):
+    elif last_feed_type == "Top-Off / Snack" or (not is_overnight_hours and 0 < last_feed_dur < learned_full_mins):
         hunger_threshold = max(85, int(learned_day_feed_gap * 0.72))
     else:
         hunger_threshold = learned_night_feed_gap if is_overnight_hours else learned_day_feed_gap
@@ -2390,7 +2403,7 @@ def render_live_war_room():
     ntfy_configured = bool(st.secrets.get("NTFY_TOPIC", "").strip())
     push_tag = " • 📲 Push On" if ntfy_configured else ""
     cap_col, test_col = st.columns([4, 1])
-    cap_col.caption(f"🧠 {cal_note} • Full feed: ≥{learned_full_mins}m{debt_tag}{push_tag}")
+    cap_col.caption(f"🧠 {cal_note} • Full feed: ≥{learned_full_mins}m (auto-scaled){debt_tag}{push_tag}")
     if ntfy_configured:
         if test_col.button("📲 Test Push", use_container_width=True):
             ok = send_ntfy_alert(
