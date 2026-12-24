@@ -12,7 +12,7 @@ TZ = pytz.timezone("America/New_York")
 CALVIN_DOB = date(2026, 7, 12)
 FERBER_START_DATE = date(2026, 12, 19)  # Dec 23, 2026 = Day 5; rolls at 6:30 AM
 
-# --- AWAKE GAP TAG HELPERS (NO DB SCHEMA CHANGE NEEDED) ---
+# --- AWAKE GAP & PAUSE TAG HELPERS (NO DB SCHEMA CHANGE NEEDED) ---
 def parse_awake_gap(notes_str):
     if not notes_str or not isinstance(notes_str, str):
         return 0
@@ -23,6 +23,25 @@ def set_awake_gap_note(notes_str, gap_mins):
     base = re.sub(r"\s*\|?\s*awake_gap:\d+m", "", str(notes_str or "")).strip(" |")
     if gap_mins and int(gap_mins) > 0:
         tag = f"awake_gap:{int(gap_mins)}m"
+        return f"{base} | {tag}" if base else tag
+    return base
+
+def parse_paused_at(notes_str):
+    if not notes_str or not isinstance(notes_str, str):
+        return None
+    m = re.search(r"paused_at:([0-9T:\-\.\+]+)", notes_str)
+    if not m:
+        return None
+    try:
+        dt = datetime.fromisoformat(m.group(1))
+        return dt.astimezone(TZ) if dt.tzinfo else TZ.localize(dt)
+    except Exception:
+        return None
+
+def set_paused_at_note(notes_str, dt_obj):
+    base = re.sub(r"\s*\|?\s*paused_at:[0-9T:\-\.\+]+", "", str(notes_str or "")).strip(" |")
+    if dt_obj:
+        tag = f"paused_at:{dt_obj.isoformat()}"
         return f"{base} | {tag}" if base else tag
     return base
 
@@ -462,17 +481,20 @@ def build_huckleberry_timeline(win_start, win_end, sleep_df, feed_df, diaper_df,
 
     if active_sleep and win_start <= now <= win_end:
         as_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
-        if now > win_start and as_dt < win_end:
+        paused_dt = parse_paused_at(active_sleep.get("notes", ""))
+        eff_end = paused_dt if paused_dt else now
+        if eff_end > win_start and as_dt < win_end:
             s_dt = max(win_start, as_dt)
             act_gap = parse_awake_gap(active_sleep.get("notes", ""))
-            dur_m = max(2, int(round((now - s_dt).total_seconds() / 60)) - act_gap)
+            dur_m = max(2, int(round((eff_end - s_dt).total_seconds() / 60)) - act_gap)
             s_kind = "Night Sleep" if active_sleep["sleep_type"] == "Night" else "Nap"
+            status_lbl = "Paused" if paused_dt else "Active"
             bar_rows.append({
                 "Track": "Sleep",
                 "x0": s_dt.isoformat(),
-                "x1": now.isoformat(),
+                "x1": eff_end.isoformat(),
                 "Category": s_kind,
-                "Window": f"{as_dt.strftime('%I:%M %p').lstrip('0')} – Now (Active)",
+                "Window": f"{as_dt.strftime('%I:%M %p').lstrip('0')} – {eff_end.strftime('%I:%M %p').lstrip('0')} ({status_lbl})",
                 "Duration": fmt_hm(dur_m),
                 "By": active_sleep.get("logged_by", "")
             })
@@ -661,9 +683,11 @@ def build_morning_overnight_debrief(
 
     if active_sleep and active_sleep.get("sleep_type") == "Night":
         as_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
-        if as_dt < night_end and now > fallback_night_start:
+        paused_dt = parse_paused_at(active_sleep.get("notes", ""))
+        eff_now = paused_dt if paused_dt else now
+        if as_dt < night_end and eff_now > fallback_night_start:
             s_c = max(fallback_night_start, as_dt)
-            e_c = min(night_end, now)
+            e_c = min(night_end, eff_now)
             dur_c = max(0, int(round((e_c - s_c).total_seconds() / 60)))
             if dur_c > 0:
                 n_segs_list.append((s_c, e_c, dur_c, "Night"))
@@ -802,9 +826,11 @@ def build_evening_daytime_debrief(
 
     if active_sleep and active_sleep.get("sleep_type") == "Nap":
         as_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
-        if as_dt < day_end and now > day_start:
+        paused_dt = parse_paused_at(active_sleep.get("notes", ""))
+        eff_now = paused_dt if paused_dt else now
+        if as_dt < day_end and eff_now > day_start:
             s_c = max(day_start, as_dt)
-            e_c = min(day_end, now)
+            e_c = min(day_end, eff_now)
             raw_c = max(0, int(round((e_c - s_c).total_seconds() / 60)))
             gap_c = parse_awake_gap(active_sleep.get("notes", ""))
             dur_c = max(0, raw_c - gap_c)
@@ -1154,6 +1180,8 @@ def evaluate_day_trajectory(
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         act_gap = parse_awake_gap(active_sleep.get("notes", ""))
+        paused_dt = parse_paused_at(active_sleep.get("notes", ""))
+        eff_now = paused_dt if paused_dt else now
         if active_sleep["sleep_type"] == "Nap":
             rem_budget = max(20, day_cap - total_day_mins)
             if naps_today_count >= 3 or now.hour >= 16:
@@ -1165,7 +1193,7 @@ def evaluate_day_trajectory(
                 cap_time = start_dt + timedelta(minutes=max_cap + act_gap)
                 pace = "3-Nap Pace (N1/N2 up to 120m)"
             else:
-                asleep_so_far = max(0, int((now - start_dt).total_seconds() / 60) - act_gap)
+                asleep_so_far = max(0, int((eff_now - start_dt).total_seconds() / 60) - act_gap)
                 clock_cap, cap_label = get_dynamic_n3_clock_cap(asleep_so_far, now)
                 min_cycle_cap = start_dt + timedelta(minutes=max(45, rem_budget) + act_gap)
                 cap_time = min(clock_cap, min_cycle_cap) if clock_cap > start_dt else min_cycle_cap
@@ -1190,7 +1218,6 @@ def evaluate_day_trajectory(
         return 60, "Night Mode", "Night Sleep", "Overnight Wake", None
 
     # --- FLEXIBLE 6:30–7:00 AM MORNING WAKE ANCHOR ---
-    # 6:30 AM is the earliest anchor for Nap #1; waking between 6:30–7:00 AM floats naturally
     anchor_dt = last_end_dt
     if naps_today_count == 0:
         dwt_630 = now.replace(hour=6, minute=30, second=0, microsecond=0)
@@ -1251,8 +1278,6 @@ def evaluate_day_trajectory(
 
         proj_bed = last_end_dt + timedelta(minutes=bed_ww)
 
-        # Allow a 6:00 PM early bedtime on a big-nap 2-nap day when under 6.5 months
-        # (prevents forcing a premature 3h 20m stretch while still allowing a natural 2-nap schedule at 6.5m+)
         is_big_2nap_day = (naps_today_count == 2 and total_day_mins >= 150)
         if short_nap_trim <= -20 or aborted_late_nap_today or (natural_3nap_complete and total_day_mins < 140):
             earliest_bed = now.replace(hour=17, minute=45, second=0, microsecond=0)
@@ -1311,7 +1336,23 @@ def get_recommendation(
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         act_gap = parse_awake_gap(active_sleep.get("notes", ""))
-        asleep_mins = max(0, int((now - start_dt).total_seconds() / 60) - act_gap)
+        paused_dt = parse_paused_at(active_sleep.get("notes", ""))
+        eff_now = paused_dt if paused_dt else now
+        asleep_mins = max(0, int((eff_now - start_dt).total_seconds() / 60) - act_gap)
+
+        if paused_dt:
+            pause_mins = max(0, int((now - paused_dt).total_seconds() / 60))
+            if pause_mins < 10:
+                return (
+                    f"⏸️ **Sleep Paused ({pause_mins}m stirring • {asleep_mins}m asleep banked):** "
+                    f"Watch to see if he bridges back to sleep! Under **10m** + no intervention = tap **▶️ Resume Sleep** for one continuous block."
+                )
+            return (
+                f"⏰ **Paused {pause_mins}m (Past 10m Bridge Cutoff):** "
+                f"If he's fully awake, tap **⏹️ End Sleep (from {paused_dt.strftime('%I:%M %p').lstrip('0')})**. "
+                f"If he just fell back asleep, tap **▶️ Resume Sleep** (adds {pause_mins}m awake gap)."
+            )
+
         if active_sleep["sleep_type"] == "Nap":
             current_nap_num = naps_today_count + 1
             feed_after_wake = " • **Offer feed upon waking**" if (mins_until_feed is not None and mins_until_feed <= 45) else (f" • Next feed: **{next_feed_str}**" if next_feed_str != "Log feed" else "")
@@ -1551,6 +1592,8 @@ def evaluate_and_send_pushes(
     )
 
     if active_sleep and active_sleep.get("sleep_type") == "Nap":
+        if parse_paused_at(active_sleep.get("notes", "")):
+            return
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         act_gap = parse_awake_gap(active_sleep.get("notes", ""))
         asleep_mins = max(0, int((now - start_dt).total_seconds() / 60) - act_gap)
@@ -1727,6 +1770,7 @@ def render_live_war_room():
 
     active_res = db.table("sleep_logs").select("*").is_("end_time", "null").order("id", desc=True).limit(1).execute()
     active_sleep = active_res.data[0] if active_res.data else None
+    active_paused_dt = parse_paused_at(active_sleep.get("notes", "")) if active_sleep else None
 
     last_wake_res = db.table("sleep_logs").select("*").not_.is_("end_time", "null").order("end_time", desc=True).limit(1).execute()
     last_wake = last_wake_res.data[0] if last_wake_res.data else None
@@ -1905,10 +1949,11 @@ def render_live_war_room():
     if active_sleep:
         act_s_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
         act_gap = parse_awake_gap(active_sleep.get("notes", ""))
+        eff_now = active_paused_dt if active_paused_dt else now
         if active_sleep["sleep_type"] == "Nap":
-            active_nap_mins = max(0, int((now - act_s_dt).total_seconds() / 60) - act_gap)
+            active_nap_mins = max(0, int((eff_now - act_s_dt).total_seconds() / 60) - act_gap)
         else:
-            active_night_mins = max(0, int((now - act_s_dt).total_seconds() / 60) - act_gap)
+            active_night_mins = max(0, int((eff_now - act_s_dt).total_seconds() / 60) - act_gap)
 
     live_day_sleep_mins = total_day_mins + active_nap_mins
     live_night_sleep_mins = total_night_mins + active_night_mins
@@ -2306,8 +2351,13 @@ def render_live_war_room():
     # --- 4-CARD METRIC STRIP ---
     if active_sleep:
         act_s_mins = active_nap_mins if active_sleep["sleep_type"] == "Nap" else active_night_mins
-        state_val = "Asleep"
-        state_delta = f"{act_s_mins}m asleep"
+        if active_paused_dt:
+            pause_m = max(0, int((now - active_paused_dt).total_seconds() / 60))
+            state_val = "Paused"
+            state_delta = f"{pause_m}m paused ({act_s_mins}m asleep)"
+        else:
+            state_val = "Asleep"
+            state_delta = f"{act_s_mins}m asleep"
     else:
         state_val = "Awake"
         state_delta = f"{mins_awake}m awake"
@@ -2404,7 +2454,7 @@ def render_live_war_room():
     # --- STREAMLINED 2-COLUMN ACTION PANEL (SLEEP | FEED & DIAPER) ---
     col_a, col_b = st.columns(2)
     with col_a:
-        st.caption("**Sleep (Live + Ferber + Rescue / Abort)**")
+        st.caption("**Sleep (Live + Pause + Ferber + Rescue / Abort)**")
         if not active_sleep:
             default_sleep_val = "Night" if (now.hour > 17 or (now.hour == 17 and now.minute >= 30) or now.hour < 6 or (now.hour == 6 and now.minute < 30) or aborted_late_nap_today) else "Nap"
             sleep_kind = st.segmented_control(
@@ -2496,15 +2546,54 @@ def render_live_war_room():
                 )
             else:
                 edited_act_gap = 0
-            if st.button("⏹️ Woke Up Now", use_container_width=True, type="primary"):
-                final_notes = set_awake_gap_note(active_sleep.get("notes", ""), edited_act_gap)
-                db.table("sleep_logs").update({
-                    "end_time": now.isoformat(),
-                    "rescued": rescued,
-                    "notes": final_notes
-                }).eq("id", active_sleep["id"]).execute()
-                st.session_state.active_drawer = None
-                st.rerun()
+
+            if active_paused_dt:
+                pause_mins_now = max(0, int((now - active_paused_dt).total_seconds() / 60))
+                p_lbl = active_paused_dt.strftime("%I:%M %p").lstrip("0")
+                st.caption(f"⏸️ Paused at **{p_lbl}** (**{pause_mins_now}m** elapsed)")
+                pr_col1, pr_col2 = st.columns(2)
+                if pr_col1.button("▶️ Resume Sleep", use_container_width=True, type="primary"):
+                    # Keep under 10m as one seamless bridged cycle; add awake_gap only if >= 10m
+                    cleared_notes = set_paused_at_note(active_sleep.get("notes", ""), None)
+                    new_total_gap = edited_act_gap + (pause_mins_now if pause_mins_now >= 10 else 0)
+                    final_notes = set_awake_gap_note(cleared_notes, new_total_gap)
+                    db.table("sleep_logs").update({
+                        "rescued": rescued,
+                        "notes": final_notes
+                    }).eq("id", active_sleep["id"]).execute()
+                    st.rerun()
+                if pr_col2.button(f"⏹️ End ({p_lbl})", use_container_width=True):
+                    cleared_notes = set_paused_at_note(active_sleep.get("notes", ""), None)
+                    final_notes = set_awake_gap_note(cleared_notes, edited_act_gap)
+                    db.table("sleep_logs").update({
+                        "end_time": active_paused_dt.isoformat(),
+                        "rescued": rescued,
+                        "notes": final_notes
+                    }).eq("id", active_sleep["id"]).execute()
+                    st.session_state.active_drawer = None
+                    st.rerun()
+            else:
+                sw_col1, sw_col2 = st.columns(2)
+                if sw_col1.button("⏸️ Pause Sleep", use_container_width=True):
+                    paused_notes = set_paused_at_note(
+                        set_awake_gap_note(active_sleep.get("notes", ""), edited_act_gap),
+                        now
+                    )
+                    db.table("sleep_logs").update({
+                        "rescued": rescued,
+                        "notes": paused_notes
+                    }).eq("id", active_sleep["id"]).execute()
+                    st.rerun()
+                if sw_col2.button("⏹️ Woke Up Now", use_container_width=True, type="primary"):
+                    cleared_notes = set_paused_at_note(active_sleep.get("notes", ""), None)
+                    final_notes = set_awake_gap_note(cleared_notes, edited_act_gap)
+                    db.table("sleep_logs").update({
+                        "end_time": now.isoformat(),
+                        "rescued": rescued,
+                        "notes": final_notes
+                    }).eq("id", active_sleep["id"]).execute()
+                    st.session_state.active_drawer = None
+                    st.rerun()
 
     with col_b:
         st.caption("**Feed & Diaper (Start/End Time)**")
