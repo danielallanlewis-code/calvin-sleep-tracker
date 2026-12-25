@@ -744,6 +744,7 @@ def build_morning_overnight_debrief(
         n_mood_cnt = len(n_moods)
 
     adjustments = []
+    n12_cap_lbl = "90m" if dev_profile["age_months"] < 6.5 else "120m"
     if n_total_mins > 0:
         if sleep_debt_trim > 0:
             trigger_desc = (
@@ -753,7 +754,7 @@ def build_morning_overnight_debrief(
             )
             adjustments.append(
                 f"**Recovery Trim Active (-{sleep_debt_trim}m WWs):** {trigger_desc}—"
-                f"so today's wake windows are trimmed by **{sleep_debt_trim}m** (targeting **~{fmt_hm(dynamic_awake_goal)}** awake) and N1/N2 are uncapped up to **120m**."
+                f"so today's wake windows are trimmed by **{sleep_debt_trim}m** (targeting **~{fmt_hm(dynamic_awake_goal)}** awake) and N1/N2 are capped at **{n12_cap_lbl}**."
             )
         else:
             adjustments.append(
@@ -1202,9 +1203,10 @@ def evaluate_day_trajectory(
                 cap_time = start_dt + timedelta(minutes=max_cap + act_gap)
                 pace = f"4-Nap Bridge ({max_cap}m Cap)"
             elif naps_today_count in (0, 1):
-                max_cap = min(120, rem_budget)
+                n12_limit = 90 if age_months < 6.5 else 120
+                max_cap = min(n12_limit, rem_budget)
                 cap_time = start_dt + timedelta(minutes=max_cap + act_gap)
-                pace = "3-Nap Pace (N1/N2 up to 120m)"
+                pace = f"3-Nap Pace (N1/N2 up to {n12_limit}m)"
             else:
                 asleep_so_far = max(0, int((eff_now - start_dt).total_seconds() / 60) - act_gap)
                 clock_cap, cap_label = get_dynamic_n3_clock_cap(asleep_so_far, now)
@@ -1291,10 +1293,14 @@ def evaluate_day_trajectory(
 
         proj_bed = last_end_dt + timedelta(minutes=bed_ww)
 
+        # Allow a 5:30 PM early bedtime on a big-nap 2-nap day when under 6.5 months
+        # to avoid over-stretching the final wake window past ~3h.
         is_big_2nap_day = (naps_today_count == 2 and total_day_mins >= 150)
         if short_nap_trim <= -20 or aborted_late_nap_today or (natural_3nap_complete and total_day_mins < 140):
             earliest_bed = now.replace(hour=17, minute=45, second=0, microsecond=0)
-        elif natural_3nap_complete or (is_big_2nap_day and age_months < 6.5):
+        elif is_big_2nap_day and age_months < 6.5:
+            earliest_bed = now.replace(hour=17, minute=30, second=0, microsecond=0)
+        elif natural_3nap_complete:
             earliest_bed = now.replace(hour=18, minute=0, second=0, microsecond=0)
         else:
             earliest_bed = now.replace(hour=18, minute=15 if sleep_debt_trim > 0 else 30, second=0, microsecond=0)
@@ -1344,7 +1350,7 @@ def get_recommendation(
     post_feed_poop_check, aborted_late_nap_today, aborted_current_ww=False,
     aborted_time_str=None, live_night_sleep_mins=0, day_cap=195,
     ferber_enabled=False, ferber_day=1, ferber_start_dt=None, tonight_first_start_dt=None,
-    target_val=""
+    target_val="", age_months=5.0
 ):
     if active_sleep:
         start_dt = datetime.fromisoformat(active_sleep["start_time"]).astimezone(TZ)
@@ -1368,11 +1374,12 @@ def get_recommendation(
 
         if active_sleep["sleep_type"] == "Nap":
             current_nap_num = naps_today_count + 1
+            n12_limit = 90 if age_months < 6.5 else 120
             feed_after_wake = " • **Offer feed upon waking**" if (mins_until_feed is not None and mins_until_feed <= 45) else (f" • Next feed: **{next_feed_str}**" if next_feed_str != "Log feed" else "")
             if current_nap_num >= 4 and asleep_mins >= 20:
                 return f"⏰ **WAKE HIM NOW (20m Bridge Cap):** End this 4th catnap now so bedtime stays locked around 7:00 PM.{feed_after_wake}"
-            if current_nap_num in (1, 2) and asleep_mins >= 120:
-                return f"⏰ **WAKE HIM NOW (120m Morning Cap):** Nap #{current_nap_num} hit 2 full hours. Wake gently to leave budget for afternoon sleep.{feed_after_wake}"
+            if current_nap_num in (1, 2) and asleep_mins >= n12_limit:
+                return f"⏰ **WAKE HIM NOW ({n12_limit}m Morning Cap):** Nap #{current_nap_num} hit {n12_limit}m. Wake gently to leave budget for afternoon sleep.{feed_after_wake}"
             if current_nap_num == 3:
                 dyn_cap_dt, dyn_cap_lbl = get_dynamic_n3_clock_cap(asleep_mins, now)
                 if now >= dyn_cap_dt:
@@ -1389,7 +1396,7 @@ def get_recommendation(
             elif current_nap_num == 3:
                 cap_note = f"capped at {target_val}" if target_val else "45m full-cycle floor"
             elif current_nap_num in (1, 2):
-                cap_note = f"capped at {target_val}" if target_val else "uncapped up to 120m"
+                cap_note = f"capped at {target_val}" if target_val else f"up to {n12_limit}m"
             else:
                 cap_note = "capped at 20m"
 
@@ -1547,7 +1554,7 @@ def evaluate_and_send_pushes(
     bedtime_feed_time_str, bedtime_feed_done, post_feed_poop_check,
     m_debrief, e_debrief, now, day_cap=195,
     ferber_enabled=False, ferber_day=1, ferber_start_dt=None,
-    post_nap_wait_mins=15, post_nap_wait_active=False
+    post_nap_wait_mins=15, post_nap_wait_active=False, age_months=5.0
 ):
     if not st.secrets.get("NTFY_TOPIC", "").strip():
         return
@@ -1611,6 +1618,7 @@ def evaluate_and_send_pushes(
         act_gap = parse_awake_gap(active_sleep.get("notes", ""))
         asleep_mins = max(0, int((now - start_dt).total_seconds() / 60) - act_gap)
         current_nap_num = naps_today_count + 1
+        n12_limit = 90 if age_months < 6.5 else 120
 
         if current_nap_num >= 4 and asleep_mins >= 20:
             send_ntfy_alert(
@@ -1620,13 +1628,13 @@ def evaluate_and_send_pushes(
                 tags="alarm_clock",
                 dedup_key=f"cap_bridge_{anchor_key}"
             )
-        elif current_nap_num in (1, 2) and asleep_mins >= 120:
+        elif current_nap_num in (1, 2) and asleep_mins >= n12_limit:
             send_ntfy_alert(
-                "Wake Calvin Now (120m Morning Cap)",
-                f"Nap #{current_nap_num} hit 2 full hours. Wake gently so afternoon sleep stays balanced.",
+                f"Wake Calvin Now ({n12_limit}m Morning Cap)",
+                f"Nap #{current_nap_num} hit {n12_limit}m. Wake gently so afternoon sleep stays balanced.",
                 priority="high",
                 tags="alarm_clock",
-                dedup_key=f"cap_120m_{anchor_key}"
+                dedup_key=f"cap_{n12_limit}m_{anchor_key}"
             )
         elif current_nap_num == 3 and total_day_mins >= (day_cap - 15):
             if asleep_mins >= 20:
@@ -2108,7 +2116,7 @@ def render_live_war_room():
         bedtime_feed_time_str, bedtime_feed_done, post_feed_poop_check,
         m_debrief, e_debrief, now, day_cap,
         st.session_state.ferber_enabled, st.session_state.ferber_day, ferber_start_dt,
-        st.session_state.ferber_post_nap_wait_mins, post_nap_wait_active
+        st.session_state.ferber_post_nap_wait_mins, post_nap_wait_active, dev_profile["age_months"]
     )
 
     # --- TOP HEADER & QUERY-PARAM AUTO-PARENT SELECTION ---
@@ -2396,7 +2404,7 @@ def render_live_war_room():
         pre_nap_feed_time_str, post_feed_poop_check, aborted_late_nap_today, aborted_current_ww,
         aborted_time_str, live_night_sleep_mins, day_cap,
         st.session_state.ferber_enabled, st.session_state.ferber_day, ferber_start_dt, tonight_first_start_dt,
-        target_val
+        target_val, dev_profile["age_months"]
     ))
 
     debt_tag = f" • Recovery -10m WW trim ({m_debrief['quality']['badge']})" if sleep_debt_trim > 0 else (f" • Last Night: {m_debrief['quality']['badge']}" if m_debrief["n_total_mins"] > 0 else "")
