@@ -744,7 +744,7 @@ def build_morning_overnight_debrief(
         n_mood_cnt = len(n_moods)
 
     adjustments = []
-    n12_cap_lbl = "90m" if dev_profile["age_months"] < 6.5 else "120m"
+    n12_cap_lbl = "120m"
     if n_total_mins > 0:
         if sleep_debt_trim > 0:
             trigger_desc = (
@@ -1203,7 +1203,7 @@ def evaluate_day_trajectory(
                 cap_time = start_dt + timedelta(minutes=max_cap + act_gap)
                 pace = f"4-Nap Bridge ({max_cap}m Cap)"
             elif naps_today_count in (0, 1):
-                n12_limit = 90 if age_months < 6.5 else 120
+                n12_limit = 120
                 max_cap = min(n12_limit, rem_budget)
                 cap_time = start_dt + timedelta(minutes=max_cap + act_gap)
                 pace = f"3-Nap Pace (N1/N2 up to {n12_limit}m)"
@@ -1374,7 +1374,7 @@ def get_recommendation(
 
         if active_sleep["sleep_type"] == "Nap":
             current_nap_num = naps_today_count + 1
-            n12_limit = 90 if age_months < 6.5 else 120
+            n12_limit = 120
             feed_after_wake = " • **Offer feed upon waking**" if (mins_until_feed is not None and mins_until_feed <= 45) else (f" • Next feed: **{next_feed_str}**" if next_feed_str != "Log feed" else "")
             if current_nap_num >= 4 and asleep_mins >= 20:
                 return f"⏰ **WAKE HIM NOW (20m Bridge Cap):** End this 4th catnap now so bedtime stays locked around 7:00 PM.{feed_after_wake}"
@@ -1618,7 +1618,7 @@ def evaluate_and_send_pushes(
         act_gap = parse_awake_gap(active_sleep.get("notes", ""))
         asleep_mins = max(0, int((now - start_dt).total_seconds() / 60) - act_gap)
         current_nap_num = naps_today_count + 1
-        n12_limit = 90 if age_months < 6.5 else 120
+        n12_limit = 120
 
         if current_nap_num >= 4 and asleep_mins >= 20:
             send_ntfy_alert(
